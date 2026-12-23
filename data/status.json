@@ -1,5 +1,5 @@
 {
- "started_utc": "2026-12-23 12:27",
+ "started_utc": "2026-12-23 14:43",
  "today": "2026-12-23",
  "universe": {
   "sp500": "Wikipedia，503 只",
@@ -25,9 +25,9 @@
   "got": 534,
   "missing": [],
   "errors": [],
-  "seconds": 59,
-  "last_bar": "2026-12-21",
-  "patched_from_quote": 517
+  "seconds": 72,
+  "last_bar": "2026-12-23",
+  "patched_from_quote": 0
  },
  "quotes": {
   "ok": true,
@@ -36,13 +36,21 @@
   "errors": [],
   "seconds": 7
  },
+ "statements": {
+  "ok": true,
+  "asked": 57,
+  "got": 57,
+  "failed": [],
+  "stopped_early": null,
+  "seconds": 66
+ },
  "estimates": {
   "ok": true,
   "asked": 508,
   "got": 508,
   "failed": [],
   "stopped_early": null,
-  "seconds": 206
+  "seconds": 272
  },
  "events": {
   "ok": true,
@@ -50,15 +58,7 @@
   "got": 90,
   "failed": [],
   "stopped_early": null,
-  "seconds": 37
- },
- "statements": {
-  "ok": true,
-  "asked": 32,
-  "got": 32,
-  "failed": [],
-  "stopped_early": null,
-  "seconds": 22
+  "seconds": 51
  },
  "build": {
   "no_facts": [],
@@ -68,34 +68,34 @@
   "supplemented": [
    "AEE",
    "AEP",
+   "APA",
+   "BAX",
    "BXP",
    "C",
    "CEG",
+   "CI",
+   "CLX",
    "CMS",
    "CNP",
+   "COP",
    "D",
-   "DLR",
-   "DTE",
+   "DAL",
+   "DOW",
    "DUK",
-   "ES",
    "ESS",
-   "ETR",
    "EVRG",
    "EXC",
+   "FANG",
+   "FCX",
    "FE",
    "FRT",
+   "INCY",
    "KIM",
-   "LNT",
    "MAA",
    "NEE",
    "PCG",
    "PEG",
-   "PLD",
-   "PPL",
-   "ROST",
-   "SO",
-   "SRE",
-   "VMRK"
+   "PLD"
   ],
   "crashed": []
  },
@@ -104,11 +104,11 @@
   "estimates_today": 508,
   "estimates_used": 508,
   "with_deep_data": 90,
-  "stale_filers": 32,
-  "supplemented": 31
+  "stale_filers": 57,
+  "supplemented": 42
  },
- "finished_utc": "2026-12-23 12:36",
- "seconds": 548,
- "as_of": "2026-12-22",
- "document_mb": 3.16
+ "finished_utc": "2026-12-23 14:54",
+ "seconds": 717,
+ "as_of": "2026-12-23",
+ "document_mb": 3.21
 }
