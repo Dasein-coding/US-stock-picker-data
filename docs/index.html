@@ -372,7 +372,8 @@ function viewStatus() {
   }).join("");
   const w = cfg.weights, g = cfg.gate, cn = document.documentElement.classList.contains("cn-colors");
   return `<div class="box"><h2>数据状态</h2><p class="note">数据日期 ${esc(D.as_of)}，生成于 ${esc(D.generated_utc)} UTC，引擎版本 ${esc(D.engine)}${st.seconds ? "，运行 " + st.seconds + " 秒" : ""}。</p>
-    <div class="tbl-wrap"><table><thead><tr><th>数据</th><th>状态</th><th class="n">取得 / 应取</th><th>说明</th></tr></thead><tbody>${rows || `<tr><td colspan="4">没有状态记录</td></tr>`}</tbody></table></div></div>
+    <div class="tbl-wrap"><table><thead><tr><th>数据</th><th>状态</th><th class="n">取得 / 应取</th><th>说明</th></tr></thead><tbody>${rows || `<tr><td colspan="4">没有状态记录</td></tr>`}</tbody></table></div>
+    ${st.scoring_error_count ? `<p class="note" style="color:var(--warn)">有 ${st.scoring_error_count} 处计算出错并被跳过：${esc((st.scoring_errors || []).slice(0, 5).join("；"))}</p>` : ""}</div>
   <div class="box"><h2>筛选方法</h2>
     <ul class="pts"><li>质量门槛（硬性）：一般企业看 ROIC（5年中位数不低于 ${pct(g.roic_5y_min, 0)} 或不低于行业中位数）、净负债/EBITDA 不高于 ${g.net_debt_to_ebitda_max} 倍、利息覆盖不低于 ${g.interest_coverage_min} 倍、近5年至少 ${g.fcf_positive_years_min} 年自由现金流为正、F-score 不低于 ${g.piotroski_min}、M-score 低于 ${g.beneish_max}；银行、保险、房地产信托、公用事业各用自己的指标。</li>
     <li>估值：与自身十年历史比（分位不高于 ${pct(cfg.valuation.hist_cheap_pct, 0)}）或情景估值空间不低于 ${pct(cfg.valuation.min_margin_of_safety, 0)}，并与同行业比较；盈利随周期大幅波动的公司改用收入和净资产口径。</li>

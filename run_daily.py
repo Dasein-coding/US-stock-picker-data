@@ -326,16 +326,39 @@ def run(provider, out_dir, today, config, notice=None):
             return {}, {"ok": False, "asked": len(args[0]), "got": 0, "error": "%s: %s" % (type(exc).__name__, str(exc)[:160])}
 
     basic, status["estimates"] = safely("estimates", order, SRC.BASIC_SETS, True, budget.get("estimates_s", 480))
-    info_today = {s: N.normalise_quote(d.get("info") or {}, today) for s, d in basic.items() if d.get("info")}
+    parse_errors = []
+
+    def parsed(fn, sym, doc):
+        try:
+            return fn(doc, today)
+        except Exception as exc:                    # one odd ticker must not stop the run
+            parse_errors.append("%s: %s: %s" % (sym, type(exc).__name__, str(exc)[:120]))
+            return {}
+
+    info_today = {s: parsed(N.normalise_quote, s, d.get("info") or {}) for s, d in basic.items() if d.get("info")}
+    info_today = {s: q for s, q in info_today.items() if q}
+    # where the batch quote is missing, the per-ticker quote supplies the latest session
+    late = 0
+    for s, q in info_today.items():
+        if s not in batch and s in frames:
+            frames[s], did = provider.patch_last_bar(frames[s], q)
+            late += did
+    if late:
+        status["prices"]["patched_from_quote"] = patched + late
+        log("latest session added from per-ticker quotes for %d more symbols" % late)
     deep_n = int(budget.get("deep_symbols", 90))
     quotes = quotes_now(info_today)
-    est_today = {s: N.normalise_estimates(d, today) for s, d in basic.items()}
+    est_today = {s: parsed(N.normalise_estimates, s, d) for s, d in basic.items()}
     top = order[:deep_n]
     deep, status["events"] = safely("events", top, SRC.DEEP_SETS, False, budget.get("events_s", 240))
     for s, d in deep.items():
         merged = dict(basic.get(s) or {})
         merged.update(d)
-        est_today[s] = N.normalise_estimates(merged, today)
+        est_today[s] = parsed(N.normalise_estimates, s, merged)
+    est_today = {s: e for s, e in est_today.items() if e}
+    if parse_errors:
+        status["parse_errors"] = parse_errors[:30]
+        log("could not parse quote data for %d tickers, e.g. %s" % (len(parse_errors), parse_errors[0]))
     statements = {}
     if stale:
         statements, status["statements"] = safely("statements", stale[:60], SRC.STATEMENT_SETS, False,

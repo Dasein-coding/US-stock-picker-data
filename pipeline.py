@@ -96,14 +96,16 @@ def build(universe, facts_by_symbol, subs_by_symbol, frames, quotes, ests, today
                            "total_cash": quote.get("total_cash")}
                 if rec["price"] and quote.get("shares"):     # market value at the price actually used
                     overlay["market_cap"] = rec["price"] * quote["shares"]
-                fund = F.analyze(facts, price=rec["price"], shares_hint=quote.get("shares"), today=today, overlay=overlay)
+                fund = F.analyze(facts, price=rec["price"], shares_hint=quote.get("shares"), today=today,
+                                 overlay=overlay, splits=splits.get(ysym))
                 raw = statements.get(ysym)
                 if raw and "error" not in fund:
                     extra = N.statement_facts(raw, fund["latest_period_end"])
                     if extra:
                         facts = dict(facts)
                         facts.update(extra)
-                        fund2 = F.analyze(facts, price=rec["price"], shares_hint=quote.get("shares"), today=today, overlay=overlay)
+                        fund2 = F.analyze(facts, price=rec["price"], shares_hint=quote.get("shares"), today=today,
+                                          overlay=overlay, splits=splits.get(ysym))
                         if "error" not in fund2 and fund2["latest_period_end"] > fund["latest_period_end"]:
                             fund = fund2
                             stats["supplemented"].append(sym)
@@ -385,7 +387,8 @@ def finish(recs, frames, cfg, today, picks_log=None, rf=None, vix=None, data_sta
     as_of = max(days.items(), key=lambda kv: (kv[1], kv[0]))[0] if days else today.isoformat()
     # a pick made on the same data date is being regenerated, not repeated
     recent = {s: d for s, d in recent.items() if d < as_of}
-    picks = S.score_universe(recs, cfg, today, rf=rf, recent_picks=recent)
+    errors = []
+    picks = S.score_universe(recs, cfg, today, rf=rf, recent_picks=recent, errors=errors)
     by_sym = {r["symbol"]: r for r in recs}
     live = [r for r in recs if r["stage"] != "unsupported"]
 
@@ -401,7 +404,12 @@ def finish(recs, frames, cfg, today, picks_log=None, rf=None, vix=None, data_sta
     bench = frames.get("SPY")
     tracking = []
     for p in sorted(picks_log, key=lambda x: (x["date"], x.get("rank", 0)), reverse=True):
-        st = track_pick(p, frames.get(p.get("yahoo") or p["symbol"].replace(".", "-")), bench)
+        try:
+            st = track_pick(p, frames.get(p.get("yahoo") or p["symbol"].replace(".", "-")), bench)
+        except Exception as exc:
+            errors.append("%s 推荐跟踪: %s: %s" % (p["symbol"], type(exc).__name__, str(exc)[:140]))
+            st = {"symbol": p["symbol"], "date": p["date"], "price_at_pick": p.get("price"), "status": "no_data",
+                  "tranches": [], "events": []}
         st.update({"name": p.get("name"), "sector": p.get("sector"), "rank": p.get("rank"),
                    "composite": (p.get("scores") or {}).get("composite"),
                    "review_line": ((p.get("plan") or {}).get("risk") or {}).get("review_line"),
@@ -412,9 +420,18 @@ def finish(recs, frames, cfg, today, picks_log=None, rf=None, vix=None, data_sta
     stocks = []
     for r in recs:
         spark = None
-        if r["stage"] in ("pick", "candidate", "tracked", "wait") and frames.get(r["yahoo"]) is not None:
-            spark = sparkline(frames[r["yahoo"]])
-        stocks.append(export(r, spark))
+        try:
+            if r["stage"] in ("pick", "candidate", "tracked", "wait") and frames.get(r["yahoo"]) is not None:
+                spark = sparkline(frames[r["yahoo"]])
+            stocks.append(export(r, spark))
+        except Exception as exc:
+            errors.append("%s 输出: %s: %s" % (r["symbol"], type(exc).__name__, str(exc)[:140]))
+            stocks.append({"symbol": r["symbol"], "name": r.get("name"), "sector": r.get("sector"),
+                           "sector_cn": S.SECTOR_CN.get(r.get("sector"), r.get("sector")), "sub": r.get("sub"),
+                           "template": r.get("template"), "in": r.get("in") or [], "price": r.get("price"),
+                           "price_date": r.get("price_date"), "stage": "unsupported",
+                           "stage_text": "输出时出错，已跳过（见数据状态）", "scores": {}})
+    picks = [s for s in picks if any(x["symbol"] == s and x["stage"] == "pick" for x in stocks)]
     order = {"pick": 0, "candidate": 1, "tracked": 2, "wait": 3, "structural": 4, "not_cheap": 5, "gate_fail": 6, "unsupported": 7}
     stocks.sort(key=lambda s: (order.get(s["stage"], 9), -(s["scores"].get("composite") or 0)))
     counts = {}
@@ -431,8 +448,10 @@ def finish(recs, frames, cfg, today, picks_log=None, rf=None, vix=None, data_sta
         "picks": picks, "counts": counts, "universe": len(recs),
         "market": S.market_regime(spy_t, vix, rf, live),
         "config": cfg, "tracking": tracking, "stocks": stocks,
-        "data_status": data_status or {},
+        "data_status": dict(data_status or {}, scoring_errors=errors[:40], scoring_error_count=len(errors)),
         "labels": {"stage": S.STAGE_CN, "template": S.TEMPLATE_CN, "setup": T.SETUP_NAMES},
     }
     log("stages: %s | picks: %s" % (counts, picks))
+    for e in errors[:15]:
+        log("  calculation error: " + e)
     return doc, picks_log

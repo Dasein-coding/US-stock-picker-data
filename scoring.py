@@ -720,15 +720,22 @@ QUANT_WEIGHTS = {"momentum": 25, "low_vol": 15, "gp_assets": 15, "accruals": 10,
                  "revision": 15, "reversal": 10}
 
 
-def score_universe(recs, cfg, today, rf=None, recent_picks=None):
+def score_universe(recs, cfg, today, rf=None, recent_picks=None, errors=None):
     """Fill in scores, the funnel stage and today's picks for a list of records.
 
     Each record needs: symbol, name, sector, sub, template, price, fund, tech and optionally
     quote, est, hist, filing_flags.  Records with fund["error"] or tech["error"] are marked
     "unsupported".  Returns the list of picked symbols (best first).
+
+    One company with unexpected data must never stop the run: a failure in any per-company
+    step is recorded in `errors` (a list, if given) and that company is set aside.
     """
     rf = rf if rf is not None else cfg["model"]["risk_free_default"]
     recent_picks = recent_picks or {}
+    errors = errors if errors is not None else []
+
+    def failed(r, where, exc):
+        errors.append("%s %s: %s: %s" % (r["symbol"], where, type(exc).__name__, str(exc)[:140]))
     live = []
     for r in recs:
         why = None
@@ -746,15 +753,22 @@ def score_universe(recs, cfg, today, rf=None, recent_picks=None):
             live.append(r)
 
     # ---- per-record pieces that do not need the cross-section
+    good = []
     for r in live:
-        r["cyclical"] = is_cyclical(r, cfg)
-        r["view"] = estimate_view(r, today)
-        r["temporary"] = temporary(r, r["view"], cfg)
-        r["events"] = events(r, r["view"], today)
-        r["fair"] = fair_value(r, r["view"], rf, cfg)
-        r["hist_pct"], r["hist_detail"] = own_history(r)
-        r["_q"] = quality_inputs(r)
-        r["_y"] = yields_for_peers(r, r["view"])
+        try:
+            r["cyclical"] = is_cyclical(r, cfg)
+            r["view"] = estimate_view(r, today)
+            r["temporary"] = temporary(r, r["view"], cfg)
+            r["events"] = events(r, r["view"], today)
+            r["fair"] = fair_value(r, r["view"], rf, cfg)
+            r["hist_pct"], r["hist_detail"] = own_history(r)
+            r["_q"] = quality_inputs(r)
+            r["_y"] = yields_for_peers(r, r["view"])
+            good.append(r)
+        except Exception as exc:
+            failed(r, "估值与预期", exc)
+            r.update({"stage": "unsupported", "stage_text": "计算出错，已跳过（见数据状态）", "scores": {}})
+    live = good
 
     by_tmpl, by_sector = {}, {}
     for r in live:
@@ -783,7 +797,12 @@ def score_universe(recs, cfg, today, rf=None, recent_picks=None):
             x["quality_score"] = None if v is None else round(100.0 * v, 1)
             x["quality_parts"] = {k: (None if ranks[k][x["symbol"]] is None else round(ranks[k][x["symbol"]], 2)) for k in weights}
     for r in live:
-        r["gate"] = gate(r, sector_roic.get(r["sector"]), cfg)
+        try:
+            r["gate"] = gate(r, sector_roic.get(r["sector"]), cfg)
+        except Exception as exc:
+            failed(r, "质量门槛", exc)
+            r["gate"] = {"pass": False, "checks": [chk("门槛计算", False, "计算出错，按未通过处理", "—")],
+                         "fails": ["门槛计算出错"], "missing": []}
 
     # ---- valuation: own history, sector, scenario value
     for sec, group in by_sector.items():
@@ -854,8 +873,12 @@ def score_universe(recs, cfg, today, rf=None, recent_picks=None):
 
     # ---- build plans (after the scenario values are known)
     for r in live:
-        r["plan"] = P.build_plan(r["tech"], fair=r["fair"] if r["fair"].get("base") else None,
-                                 days_to_earnings=r["view"].get("days_to_earnings"))
+        try:
+            r["plan"] = P.build_plan(r["tech"], fair=r["fair"] if r["fair"].get("base") else None,
+                                     days_to_earnings=r["view"].get("days_to_earnings"))
+        except Exception as exc:
+            failed(r, "建仓计划", exc)
+            r["plan"] = {"status": "no_plan", "reason": "建仓计划计算出错"}
 
     # ---- picks: best composite first, limited per sector, not repeated within the block window
     cands = sorted((r for r in live if r["stage"] == "candidate" and r["scores"]["composite"] is not None),
@@ -869,6 +892,9 @@ def score_universe(recs, cfg, today, rf=None, recent_picks=None):
         if r["scores"]["composite"] < pc["min_composite"]:
             r["stage_text"] = "通过全部筛选，但综合分 %.1f 低于推荐线 %.0f" % (r["scores"]["composite"], pc["min_composite"])
             continue
+        if (r.get("plan") or {}).get("status") != "ok":
+            r["stage_text"] = "通过全部筛选，但无法生成建仓计划：" + str((r.get("plan") or {}).get("reason") or "")
+            continue
         if len(picks) >= pc["max_per_day"]:
             r["stage_text"] = "通过全部筛选，综合分排在今日前 %d 名之后" % pc["max_per_day"]
             continue
@@ -879,7 +905,12 @@ def score_universe(recs, cfg, today, rf=None, recent_picks=None):
         r["stage"], r["stage_text"] = "pick", "今日推荐第 %d 名" % (len(picks) + 1)
         picks.append(r["symbol"])
     for r in live:
-        r["thesis"] = thesis(r, cfg)
+        try:
+            r["thesis"] = thesis(r, cfg)
+        except Exception as exc:
+            failed(r, "文字说明", exc)
+            r["thesis"] = {"quality": [], "valuation": [], "temporary": list(r["temporary"].get("text") or []),
+                           "timing": [], "risks": ["文字说明生成出错，请直接看各项数字"]}
         for k in ("_q", "_y"):
             r.pop(k, None)
     return picks

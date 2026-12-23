@@ -331,10 +331,29 @@ class Flow(object):
 class Company(object):
     """All periods of one company."""
 
-    def __init__(self, facts, currency=None):
+    def __init__(self, facts, currency=None, splits=None):
+        """splits: [(date, ratio)] stock splits, e.g. (2024-06-10, 10.0).  Per-share figures and
+        share counts are then restated to today's share basis: a figure counts as stated on
+        the basis of the day it was last filed, so every later split is applied to it."""
         self.facts = facts or {}
         self.currency = currency or self.detect_currency()
         self.cache = {}
+        self.splits = sorted((d if isinstance(d, dt.date) else to_date(str(d)[:10]), float(r))
+                             for d, r in (splits or []) if r and float(r) > 0)
+
+    def split_factor(self, filed):
+        """Product of the ratios of all splits after the date a figure was (last) filed."""
+        if not self.splits or not filed:
+            return 1.0
+        try:
+            day = to_date(str(filed)[:10])
+        except ValueError:
+            return 1.0
+        k = 1.0
+        for d, r in self.splits:
+            if d > day:
+                k *= r
+        return k
 
     # ---- units -----------------------------------------------------------
     def detect_currency(self):
@@ -375,7 +394,11 @@ class Company(object):
                 k = (to_date(row[0]), to_date(row[1]))
                 if k[1] < k[0] or k in direct:
                     continue                         # an earlier (preferred) tag has this period
-                direct[k] = (float(row[2]), row[5] or row[4] or "", tag, row[4] or row[5] or "")
+                value = float(row[2])
+                if kind != "money" and self.splits and not tag.startswith("yq:"):
+                    adj = self.split_factor(row[4] or row[5])
+                    value = value / adj if kind == "per_share" else value * adj
+                direct[k] = (value, row[5] or row[4] or "", tag, row[4] or row[5] or "")
         f = Flow(direct, additive)
         self.cache[name] = f
         return f
@@ -425,6 +448,8 @@ class Company(object):
                 d = to_date(row[1])
                 if d not in out:
                     out[d] = float(row[2])
+                    if kind == "shares" and self.splits and not tag.startswith("yq:"):
+                        out[d] *= self.split_factor(row[4] or row[5])
                     used[d] = tag
         self.cache[("s", name)] = out
         self.cache[("tag", name)] = used
@@ -817,7 +842,7 @@ def diluted_shares_filed(co, end):
     return None, ""
 
 
-def analyze(facts, price=None, shares_hint=None, today=None, overlay=None):
+def analyze(facts, price=None, shares_hint=None, today=None, overlay=None, splits=None):
     """All fundamental figures for one company.
 
     facts        compact EDGAR facts for the company
@@ -826,10 +851,11 @@ def analyze(facts, price=None, shares_hint=None, today=None, overlay=None):
     overlay      optional current figures from the quote source, used in preference to the
                  XBRL balance sheet where tags vary too much between companies:
                  {"market_cap", "enterprise_value", "total_debt", "total_cash"}
+    splits       [(date, ratio)] stock splits; EPS and share counts are put on today's basis
     Returns a dict; values that cannot be computed are None.
     """
     overlay = overlay or {}
-    co = Company(facts)
+    co = Company(facts, splits=splits)
     fys = co.fiscal_years()
     out = {"currency": co.currency, "fiscal_year_ends": [e.isoformat() for e in fys[-12:]]}
     end = co.latest_end()
@@ -1117,8 +1143,7 @@ def valuation_history(facts, month_prices, splits=None, years=10, price_now=None
                   history) and "stats" (where today sits in the company's own history)
     Returns {"series": {"pe": [(date, v)...], ...}, "now": {...}, "stats": {...}}
     """
-    co = Company(facts)
-    splits = sorted((d if isinstance(d, dt.date) else to_date(str(d)[:10]), r) for d, r in (splits or []))
+    co = Company(facts, splits=splits)             # share counts restated to today's basis
     f_ni = co.flow("net_income")
     known = {}                                       # period end -> date it became public
     for (s, e) in f_ni.direct:
@@ -1135,13 +1160,7 @@ def valuation_history(facts, month_prices, splits=None, years=10, price_now=None
 
     def figures(end):
         if end not in cache:
-            sh, basis = diluted_shares_filed(co, end)
-            factor = 1.0
-            basis_date = to_date(basis) if basis else end
-            for d, ratio in splits:                  # splits after the filing that states the count
-                if d > basis_date and ratio:
-                    factor *= ratio
-            cache[end] = (ttm_block(co, end), balance_block(co, end), None if sh is None else sh * factor)
+            cache[end] = (ttm_block(co, end), balance_block(co, end), diluted_shares(co, end))
         return cache[end]
 
     first = month_prices[-1][0] - dt.timedelta(days=int(365.25 * years))
