@@ -12,7 +12,8 @@ Outputs (relative to --out, default the repository root):
     data/est_cache.json.gz   last good per-ticker quote details and estimates
     data/status.json         what was collected, what failed
     data/run_log.txt         log of the latest run
-    data/notify.md           written only when there are picks for a new data date
+    data/notify.md           written when there are picks for a new data date, or when a second
+                             run for the same date ends with other picks
 """
 
 import argparse
@@ -29,8 +30,8 @@ import pipeline as PL
 import scoring as S
 import sources as SRC
 
-SLOW_QUOTE_KEYS = ("total_debt", "total_cash", "beta", "sector_y", "industry_y", "target_mean", "analysts",
-                   "rating_mean", "short_pct", "fin_currency", "name")
+SLOW_QUOTE_KEYS = ("total_debt", "total_cash", "total_revenue", "beta", "sector_y", "industry_y", "target_mean",
+                   "analysts", "rating_mean", "short_pct", "fin_currency", "name")
 DEEP_EST_KEYS = ("surprises", "actions", "insider_buys", "insider_sales_count", "last_earnings")
 CACHE_DAYS = 7
 LOG = []
@@ -235,6 +236,21 @@ def stale_filers(recs, subs_by):
     return out
 
 
+def incomplete(recs):
+    """Symbols whose SEC data lacks something the quote source's statements may supply although
+    the latest report is there: a trailing figure this kind of company needs cannot be put
+    together - a report in between is missing, the company does not tag a revenue total, or it
+    states its capital spending under a tag of its own."""
+    out = []
+    for r in recs:
+        f = r.get("fund") or {}
+        if "error" in f or not f.get("ttm"):
+            continue
+        if any(not PL.has(f, k) for k in PL.needed(r.get("template"))):
+            out.append(r["yahoo"])
+    return out
+
+
 def priority(recs):
     order = {"pick": 0, "candidate": 0, "tracked": 0, "wait": 1, "structural": 2, "not_cheap": 3, "gate_fail": 4}
     live = [r for r in recs if r.get("stage") in order]
@@ -314,9 +330,12 @@ def run(provider, out_dir, today, config, notice=None):
     S.score_universe(recs, cfg, today, rf=risk_free(frames, cfg))
     order = priority(recs)
     stale = stale_filers(recs, subs_by)
-    log("pass 1 done: %d scored, %d with a newer report than the SEC data" % (len(order), len(stale)))
+    holes = [s for s in incomplete(recs) if s not in stale]
+    log("pass 1 done: %d scored, %d with a newer report than the SEC data, %d with something missing in it" % (
+        len(order), len(stale), len(holes)))
+    stale = stale + holes
 
-    # ---- per-ticker data, best candidates first
+    # ---- per-ticker data
     budget = cfg.get("budgets") or {}
     def safely(label, *args):
         try:
@@ -324,6 +343,21 @@ def run(provider, out_dir, today, config, notice=None):
         except Exception as exc:                    # e.g. the quote library is missing or changed
             log("%s failed: %s: %s" % (label, type(exc).__name__, str(exc)[:200]))
             return {}, {"ok": False, "asked": len(args[0]), "got": 0, "error": "%s: %s" % (type(exc).__name__, str(exc)[:160])}
+
+    # statements first: they decide whether such a company passes the quality gate at all, and
+    # the order in which the remaining per-ticker data is fetched follows from that
+    statements = {}
+    if stale:
+        statements, status["statements"] = safely("statements", stale[:150], SRC.STATEMENT_SETS, False,
+                                                  budget.get("statements_s", 300))
+    if statements:
+        try:
+            recs, _ = PL.build(universe, facts_by, subs_by, frames, quotes, ests_now({}), today,
+                               monthly=monthly, splits=splits, statements=statements, log=log)
+            S.score_universe(recs, cfg, today, rf=risk_free(frames, cfg))
+            order = priority(recs)
+        except Exception as exc:                    # keep the order of pass 1
+            log("re-ranking with statements failed: %s: %s" % (type(exc).__name__, str(exc)[:200]))
 
     basic, status["estimates"] = safely("estimates", order, SRC.BASIC_SETS, True, budget.get("estimates_s", 480))
     parse_errors = []
@@ -359,10 +393,6 @@ def run(provider, out_dir, today, config, notice=None):
     if parse_errors:
         status["parse_errors"] = parse_errors[:30]
         log("could not parse quote data for %d tickers, e.g. %s" % (len(parse_errors), parse_errors[0]))
-    statements = {}
-    if stale:
-        statements, status["statements"] = safely("statements", stale[:60], SRC.STATEMENT_SETS, False,
-                                                  budget.get("statements_s", 150))
 
     # ---- final pass
     ests = ests_now(est_today)
@@ -385,6 +415,10 @@ def run(provider, out_dir, today, config, notice=None):
     as_of = doc["as_of"]
     prev = read_json(os.path.join(out_dir, "data", "status.json"), {})
     new_day = prev.get("as_of") != as_of
+    # a second run for the same data date that ends with other picks (after a change to the
+    # code or the settings) is announced again; an identical one is not
+    earlier = read_json(os.path.join(out_dir, "data", "history", as_of + ".json"), {}).get("picks")
+    revised = (not new_day) and earlier is not None and list(earlier) != list(doc["picks"])
     size = write_page_data(os.path.join(out_dir, "docs", "data.json"), no_nan(doc))
     write_json(picks_path, no_nan(picks_log), indent=1)
     hist = {"as_of": as_of, "picks": doc["picks"],
@@ -406,9 +440,9 @@ def run(provider, out_dir, today, config, notice=None):
     notify = os.path.join(out_dir, "data", "notify.md")
     if os.path.exists(notify):
         os.remove(notify)
-    if doc["picks"] and new_day and (cfg.get("notify") or {}).get("github_issue", True):
+    if (cfg.get("notify") or {}).get("github_issue", True) and ((doc["picks"] and new_day) or revised):
         with open(notify, "w", encoding="utf-8") as fh:
-            fh.write(notify_text(doc))
+            fh.write(notify_text(doc, earlier if revised else None))
     summary = summary_text(doc, status)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
@@ -443,11 +477,16 @@ def page_url():
     return "https://%s.github.io/%s/" % (owner.lower(), name)
 
 
-def notify_text(doc):
+def notify_text(doc, replaced=None):
+    """The reminder.  replaced: the picks an earlier run announced for the same data date."""
     by = {s["symbol"]: s for s in doc["stocks"]}
     # first line: the title of the notification; the text starts on line 3
-    lines = ["选股提醒 %s：%s" % (doc["as_of"], "、".join(doc["picks"])), "",
+    lines = ["选股提醒 %s%s：%s" % (doc["as_of"], "（更新）" if replaced is not None else "", "、".join(doc["picks"]) or "无推荐"), "",
              "数据日期 %s，今日推荐 %d 只。" % (doc["as_of"], len(doc["picks"])), ""]
+    if replaced is not None:
+        gone = [s for s in replaced if s not in doc["picks"]]
+        lines += ["这是同一数据日期的重新计算，取代此前的提醒（此前为：%s）。%s" % (
+            "、".join(replaced) or "无推荐", ("不再推荐：" + "、".join(gone) + "。") if gone else ""), ""]
     for i, sym in enumerate(doc["picks"], 1):
         s = by[sym]
         first = ((s.get("plan") or {}).get("entries") or [{}])[0]

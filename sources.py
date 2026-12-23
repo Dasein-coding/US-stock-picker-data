@@ -669,7 +669,7 @@ def get_quotes(symbols, log=print):
 
 BASIC_SETS = ("eps_trend", "eps_revisions", "earnings_estimate", "revenue_estimate")
 DEEP_SETS = ("earnings_history", "calendar", "upgrades_downgrades", "insider_transactions")
-STATEMENT_SETS = ("quarterly_income_stmt", "quarterly_cashflow", "quarterly_balance_sheet")
+STATEMENT_SETS = ("quarterly_income_stmt", "quarterly_cashflow", "quarterly_balance_sheet", "income_stmt", "cashflow")
 
 
 def get_ticker_data(symbols, sets, with_info=True, budget_s=420, pause=0.25, log=print, label="tickers"):

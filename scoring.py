@@ -255,6 +255,20 @@ def gate(rec, sector_roic_median, cfg):
                       "近 %d 个财年中 %s 年盈利；近十二个月净利润 %s" % (have_years, pos_years, yi(t.get("net_income"))),
                       "近5个财年至少 %d 年盈利，且近十二个月盈利" % g["profit_positive_years_min"]))
 
+    need = [("净利润", t.get("net_income")), ("经营现金流", t.get("cfo"))]
+    if tmpl != "bank":
+        need.insert(0, ("收入", t.get("revenue")))
+    if tmpl == "general":                            # without it free cash flow would just be operating cash flow
+        need.append(("资本开支", t.get("capex")))
+    lack = [n for n, v in need if v is None]
+    checks.append(chk("关键财务数据", not lack, "缺少：" + "、".join(lack) if lack else "所需数据齐全",
+                      "近十二个月的收入、净利润、经营现金流（一般企业还包括资本开支）都能取得"))
+
+    gap = fund.get("restatement_gap")
+    if gap is not None and gap > 0.03:               # shown only when there is something to show
+        checks.append(chk("口径一致性", gap <= 0.10, "年内累计收入与各季度之和相差 %s：公司重述过财务口径（分拆或出售业务）" % fp(gap),
+                          "相差不超过 10%；超过时近十二个月数字混有新旧口径，不可靠"))
+
     if tmpl == "general":
         roic5, roic = m.get("roic_5y_median"), m.get("roic")
         ok5 = None if roic5 is None else (roic5 >= g["roic_5y_min"] or (sector_roic_median is not None and roic5 >= sector_roic_median))
@@ -380,6 +394,9 @@ def estimate_view(rec, today):
     out["eps_growth_fy1"], out["eps_growth_fy2"] = num(e0.get("growth")), num(e1.get("growth"))
     out["rev_growth_fy1"], out["rev_growth_fy2"] = num(r0.get("growth")), num(r1.get("growth"))
     out["analysts"] = num(e1.get("numberOfAnalysts")) or num(e0.get("numberOfAnalysts")) or num(quote.get("analysts"))
+    out["thin"] = out["analysts"] is not None and out["analysts"] < 3
+    if out["thin"]:                                  # one or two analysts are not a consensus
+        out["eps_chg_90d"] = out["eps_chg_30d"] = out["rev_breadth_30d"] = None
     sur = [s for s in (est.get("surprises") or []) if num(s.get("surprise")) is not None]
     out["surprises"] = sur[-4:]
     out["beats_4q"] = sum(1 for s in sur[-4:] if s["surprise"] > 0) if sur else None
@@ -427,6 +444,19 @@ def is_cyclical(rec, cfg):
                 or (sd is not None and sd > cfg["model"]["cyclical_margin_stdev"]))
 
 
+def usable_history(key, s):
+    """Is the history of a multiple steady enough to serve as a yardstick?
+
+    Needs three years of data and a middle half that does not span more than 3.5x.  Price to
+    book also needs a sensible level: where buybacks or write-offs have shrunk book equity,
+    the ratio swings wildly and says nothing."""
+    if s.get("n", 0) < 36 or not s.get("p25") or s["p25"] <= 0 or s["p75"] / s["p25"] > 3.5:
+        return False
+    if key == "p_book" and s["median"] > 8:
+        return False
+    return True
+
+
 def fair_value(rec, view, rf, cfg):
     """Three-scenario value per share.  A rough anchor, not a price target."""
     fund, tmpl, price = rec["fund"], rec["template"], rec["price"]
@@ -445,7 +475,7 @@ def fair_value(rec, view, rf, cfg):
         """Value implied by the company's own usual multiple (first usable of `keys`)."""
         for key in keys:
             s, cur = st_all.get(key), now_all.get(key)
-            if s and cur:
+            if s and cur and usable_history(key, s):
                 out["bear"], out["base"], out["bull"] = (round(price * s[k] / cur, 2) for k in ("p25", "median", "p75"))
                 out["method"] = "own_range"
                 out["assumptions"] = {"multiple": key, "now": cur, "p25": s["p25"], "median": s["median"],
@@ -455,8 +485,8 @@ def fair_value(rec, view, rf, cfg):
 
     if tmpl == "general" and rec.get("cyclical") and rec["sector"] in ("Energy", "Materials"):
         # depleting or commodity-priced businesses: a growing perpetuity makes no sense;
-        # anchor on what the market has usually paid for the assets and the sales
-        own_range(("p_book", "ev_sales", "p_sales"))
+        # anchor on what the market has usually paid for the sales and the assets
+        own_range(("ev_sales", "p_sales", "p_book"))
     elif tmpl == "general":
         years = fund.get("annual") or []
         cyc = rec.get("cyclical")
@@ -536,7 +566,7 @@ def own_history(rec):
     detail, pcts = [], []
     for k in keys:
         s = st.get(k)
-        if not s:
+        if not s or (k == "p_book" and not usable_history(k, s)):
             continue
         detail.append({"key": k, "name": HIST_CN[k], "now": now.get(k), "pct": s["pct"], "median": s["median"],
                        "p25": s["p25"], "p75": s["p75"], "n": s["n"]})
@@ -574,7 +604,7 @@ def temporary(rec, view, cfg):
     d_price = tech.get("ret_3m")
     d_eps = view.get("eps_chg_90d")
     out = {"price_chg_3m": d_price, "eps_chg_90d": d_eps, "multiple_chg_3m": None,
-           "estimates": view["available"]}
+           "estimates": bool(view["available"] and not view.get("thin"))}
     if d_price is not None and d_eps is not None:
         out["multiple_chg_3m"] = (1.0 + d_price) / (1.0 + d_eps) - 1.0 if d_eps > -0.99 else None
 
@@ -648,7 +678,8 @@ def temporary(rec, view, cfg):
 def events(rec, view, today):
     est = rec.get("est") or {}
     score, items = 50.0, []
-    buys = [b for b in (est.get("insider_buys") or []) if (today - to_date(b["date"])).days <= 180]
+    buys = [b for b in (est.get("insider_buys") or []) if (today - to_date(b["date"])).days <= 180
+            and (num(b.get("value")) or 0) >= 50000]
     if buys:
         total = sum(num(b.get("value")) or 0 for b in buys)
         score += 15.0 if len(buys) >= 2 or total >= 1e6 else 8.0
@@ -975,6 +1006,14 @@ def thesis(r, cfg):
             rk.append(it["text"])
     if not view["available"]:
         rk.append("没有取到分析师预期数据，“暂时性”判断只用了已披露的财报数据")
+    elif view.get("thin"):
+        rk.append("覆盖的分析师不足 3 人，盈利预期不构成一致预期，“暂时性”判断只用了已披露的财报数据")
+    if f.get("revenue_source") and f["revenue_source"] != "sec":
+        rk.append("财报数据里没有可用的收入总额：收入" + ("取自行情源" if f["revenue_source"] == "quote" else "由费用合计加税前利润（银行为净利息收入加非息收入）推算") + "，相关比率是近似值")
+    if f.get("capex_source") == "quote":
+        rk.append("公司的资本开支没有用通用标签披露，数字取自行情源的现金流量表，自由现金流及相关估值是近似值")
+    if f.get("gap_filled"):
+        rk.append("近一年有一期财报没有进入 SEC 的结构化数据，那一季的数字取自行情源；按年度计算的指标可能停留在更早的财年")
     if h.get("debt_source") == "xbrl" and h.get("xbrl_debt_agrees") is False:
         rk.append("财报标签中的有息负债可能不完整，杠杆和企业价值指标仅供参考")
     if r.get("cyclical"):

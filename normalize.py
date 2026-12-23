@@ -6,6 +6,7 @@ The inputs are plain JSON-like objects (the data step converts pandas tables wit
 `to_plain` first), so everything here can be tested without a network connection.
 """
 
+import bisect
 import datetime as dt
 import math
 
@@ -117,6 +118,7 @@ def normalise_quote(info, today=None):
         "eps_ttm": num(g("trailingEps")) or num(g("epsTrailingTwelveMonths")),
         "name": g("longName") or g("shortName"), "currency": g("currency"), "fin_currency": g("financialCurrency"),
         "total_debt": num(g("totalDebt")), "total_cash": num(g("totalCash")), "beta": num(g("beta")),
+        "total_revenue": num(g("totalRevenue")),
         "sector_y": g("sector"), "industry_y": g("industry"),
         "target_mean": num(g("targetMeanPrice")), "analysts": num(g("numberOfAnalystOpinions")),
         "rating_mean": num(g("recommendationMean")), "short_pct": num(g("shortPercentOfFloat")),
@@ -229,6 +231,7 @@ STATEMENT_FLOW = {
 }
 STATEMENT_FLOW_NEGATED = {"Capital Expenditure": "capex", "Repurchase Of Capital Stock": "buybacks",
                           "Cash Dividends Paid": "dividends"}
+STATEMENT_PER_SHARE = {"Diluted EPS": ("eps_diluted", "USD/shares"), "Diluted Average Shares": ("shares_diluted", "shares")}
 STATEMENT_STOCK = {
     "Total Assets": "total_assets", "Current Assets": "current_assets", "Current Liabilities": "current_liabilities",
     "Total Liabilities Net Minority Interest": "total_liabilities", "Stockholders Equity": "equity",
@@ -239,71 +242,136 @@ STATEMENT_STOCK = {
 }
 
 
-def statement_facts(raw, after):
-    """Quarterly statements of the quote source -> extra fact rows in the compact format.
+def statement_facts(raw, after=None, boundaries=None):
+    """Statements of the quote source -> extra fact rows in the compact format.
 
-    Used only for companies whose latest quarter is missing from the SEC's structured data
-    (mostly filers that report several legal entities in one document).  Only periods that
-    end after `after` (the last period the SEC data has) are taken, and the first of them is
-    made to start the day after it so the periods join up.  The rows are stored under pseudo
-    tags "yq:<item>", which the fundamentals step reads after all real tags.
+    Used for companies whose SEC structured data lacks something: the newest quarter (filers
+    that report several legal entities in one document), a report in the middle, or a line the
+    company states under a tag of its own (capital spending, most often).  The rows are stored
+    under pseudo tags "yq:<item>", which the fundamentals step reads after all real tags and
+    only for periods the filings do not have.
+
+    after       last period end the SEC data has.  Quarters that end later are chained from it:
+                the first of them starts the day after, so the periods join up.
+    boundaries  period ends of the filings (ISO dates).  The source shows period ends as month
+                ends even for companies on a 52/53-week calendar (up to three weeks off where
+                quarters are 12 or 16 weeks long); a date within 25 days of one of the filings'
+                own dates is moved onto it, so that the same period has the same dates in both.
+
+    Every row is also returned under "yc:<item>" (never used as a figure): the fundamentals
+    step compares those with the filings to see whether the source states the line the same
+    way before it joins a "yq:" period to periods from the filings.
     """
     out = {}
     if isinstance(after, str):
         after = dt.date.fromisoformat(after[:10])
-    cut = (after + dt.timedelta(days=20)).isoformat()
+    cut = "" if after is None else (after + dt.timedelta(days=20)).isoformat()
+    marks = sorted(str(b)[:10] for b in (boundaries or []))
+    one = dt.timedelta(days=1)
 
-    def add(tag, unit, row):
-        out.setdefault("yq:" + tag, {}).setdefault(unit, []).append(row)
+    def snap(iso):
+        """The filings' own date for a period end of the source (itself when none is near)."""
+        if not iso or not marks:
+            return iso
+        d = dt.date.fromisoformat(iso)
+        i = bisect.bisect_left(marks, iso)
+        best = None
+        for m in marks[max(0, i - 1):i + 1]:
+            gap = abs((dt.date.fromisoformat(m) - d).days)
+            if gap <= 25 and (best is None or gap < best[0]):
+                best = (gap, m)
+        return best[1] if best else iso
 
-    def periods(table):
-        """[(start, end, column position)] for the quarters after `after`, oldest first."""
-        cols = [day(c) for c in table.get("columns") or []]
-        ends = sorted(d for d in cols if d and d > cut)
-        res = []
+    def columns(table):
+        return [snap(day(c)) for c in table.get("columns") or []]
+
+    def month_end_before(e, months):
+        m = e.month - months
+        first = dt.date(e.year + (m - 1) // 12, (m - 1) % 12 + 1, 1)
+        return (first.replace(day=28) + dt.timedelta(days=4)).replace(day=1) - one
+
+    def before(end, days, months):
+        """The period end one quarter (or one year) earlier, when the table does not show it."""
+        e = dt.date.fromisoformat(end)
+        guess = e - dt.timedelta(days=days)
+        back = snap(guess.isoformat())
+        if back in marks:
+            return dt.date.fromisoformat(back)
+        return month_end_before(e, months) if (e + one).day == 1 else guess
+
+    def quarters(table):
+        """[(start, end, column position)] for every quarter of a table, oldest first."""
+        cols = columns(table)
+        ends = sorted({d for d in cols if d})
+        res, lost = [], False
         for i, end in enumerate(ends):
-            prev = dt.date.fromisoformat(ends[i - 1]) if i > 0 else after
-            if not 60 <= (dt.date.fromisoformat(end) - prev).days <= 125:
-                break                               # a gap: later quarters could not be joined up
-            res.append(((prev + dt.timedelta(days=1)).isoformat(), end, cols.index(end)))
+            e = dt.date.fromisoformat(end)
+            beyond = after is not None and end > cut             # newer than anything in the filings
+            if beyond and lost:
+                continue
+            if beyond and (i == 0 or ends[i - 1] <= cut):
+                prev = after
+            elif i > 0:
+                prev = dt.date.fromisoformat(ends[i - 1])
+            else:
+                prev = before(end, 91, 3)
+            if not 60 <= (e - prev).days <= 125:
+                if beyond:
+                    lost = True                                  # a gap: later quarters cannot be joined up
+                    continue
+                prev = before(end, 91, 3)                        # a hole in the table: this quarter stands alone
+            res.append(((prev + one).isoformat(), end, cols.index(end)))
         return res
 
-    inc = raw.get("quarterly_income_stmt")
-    cf = raw.get("quarterly_cashflow")
-    bal = raw.get("quarterly_balance_sheet")
-    for table, mapping, sign in ((inc, STATEMENT_FLOW, 1.0), (cf, STATEMENT_FLOW, 1.0), (cf, STATEMENT_FLOW_NEGATED, -1.0)):
-        if not isinstance(table, dict):
-            continue
-        spans = periods(table)
+    def years(table):
+        """[(start, end, column position)] for every fiscal year of an annual table."""
+        cols = columns(table)
+        ends = sorted({d for d in cols if d})
+        res = []
+        for i, end in enumerate(ends):
+            e = dt.date.fromisoformat(end)
+            prev = dt.date.fromisoformat(ends[i - 1]) if i > 0 else None
+            if prev is None or not 350 <= (e - prev).days <= 381:
+                prev = before(end, 365, 12)
+            if 350 <= (e - prev).days <= 381:
+                res.append(((prev + one).isoformat(), end, cols.index(end)))
+        return res
+
+    def put(item, unit, row):
+        out.setdefault("yq:" + item, {}).setdefault(unit, []).append(row)
+        out.setdefault("yc:" + item, {}).setdefault(unit, []).append(row)
+
+    def flows(table, spans):
         for label, row in zip(table.get("index") or [], table.get("data") or []):
-            item = mapping.get(str(label))
-            if not item:
+            label = str(label)
+            item, sign, unit = STATEMENT_FLOW.get(label), 1.0, "USD"
+            if item is None and label in STATEMENT_FLOW_NEGATED:
+                item, sign = STATEMENT_FLOW_NEGATED[label], -1.0
+            if item is None and label in STATEMENT_PER_SHARE:
+                item, unit = STATEMENT_PER_SHARE[label]
+            if item is None:
                 continue
             for start, end, pos in spans:
                 v = num(row[pos]) if pos < len(row) else None
                 if v is not None:
-                    add(item, "USD", [start, end, v * sign, "yahoo", end, end])
-    if isinstance(inc, dict):
-        spans = periods(inc)
-        for label, row in zip(inc.get("index") or [], inc.get("data") or []):
-            if str(label) not in ("Diluted EPS", "Diluted Average Shares"):
-                continue
-            for start, end, pos in spans:
-                v = num(row[pos]) if pos < len(row) else None
-                if v is None:
-                    continue
-                if str(label) == "Diluted EPS":
-                    add("eps_diluted", "USD/shares", [start, end, v, "yahoo", end, end])
-                else:
-                    add("shares_diluted", "shares", [start, end, v, "yahoo", end, end])
+                    put(item, unit, [start, end, v * sign, "yahoo", end, end])
+
+    for name, spans_of in (("quarterly_income_stmt", quarters), ("quarterly_cashflow", quarters),
+                           ("income_stmt", years), ("cashflow", years)):
+        table = raw.get(name)
+        if isinstance(table, dict):
+            flows(table, spans_of(table))
+    if not out:
+        return {}
+    bal = raw.get("quarterly_balance_sheet")
     if isinstance(bal, dict):
-        cols = [day(c) for c in bal.get("columns") or []]
+        cols = columns(bal)
         for label, row in zip(bal.get("index") or [], bal.get("data") or []):
             item = STATEMENT_STOCK.get(str(label))
             if not item:
                 continue
             for end, value in zip(cols, row):
                 v = num(value)
-                if end is not None and end > cut and v is not None:
-                    add(item, "USD", [None, end, v, "yahoo", end, end])
+                if end is not None and v is not None:
+                    out.setdefault("yq:" + item, {}).setdefault("USD", []).append([None, end, v, "yahoo", end, end])
     return out

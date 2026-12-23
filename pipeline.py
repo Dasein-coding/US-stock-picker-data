@@ -44,6 +44,37 @@ def merge_monthly(old_months, df):
     return [x for x in older if x[0] < first] + new
 
 
+NEEDED = {"general": ("net_income", "cfo", "revenue", "capex"), "bank": ("net_income", "cfo")}
+
+
+def needed(template):
+    """The trailing figures a company of this kind cannot do without."""
+    return NEEDED.get(template, ("net_income", "cfo", "revenue"))
+
+
+def has(fund, key):
+    """Does a result have this trailing figure from reported statements?  (Revenue taken from the
+    quote's summary field does not count.)"""
+    t = fund.get("ttm") or {}
+    return t.get(key) is not None and not (key == "revenue" and fund.get("revenue_source") == "quote")
+
+
+def ttm_known(fund, keys=("net_income", "cfo", "revenue", "capex", "eps")):
+    return sum(1 for k in keys if has(fund, k))
+
+
+def better(new, old, need=("net_income", "cfo", "revenue", "capex")):
+    """Is the result with the quote source's statements an improvement?  It must not lose a
+    figure this kind of company needs - the source sometimes has a new quarter only in part
+    (seen: EPS but no net income yet), and a complete older picture is worth more than a newer
+    one with holes - and it must reach a newer period or supply a needed figure that was missing."""
+    if any(old["ttm"].get(k) is not None and new["ttm"].get(k) is None for k in need):
+        return False
+    if new["latest_period_end"] > old["latest_period_end"]:
+        return True
+    return any(has(new, k) and not has(old, k) for k in need)
+
+
 def build(universe, facts_by_symbol, subs_by_symbol, frames, quotes, ests, today,
           monthly=None, splits=None, statements=None, log=print):
     """One record per universe member.
@@ -93,21 +124,24 @@ def build(universe, facts_by_symbol, subs_by_symbol, frames, quotes, ests, today
                 stats["no_facts"].append(sym)
             else:
                 overlay = {"market_cap": quote.get("market_cap"), "total_debt": quote.get("total_debt"),
-                           "total_cash": quote.get("total_cash")}
+                           "total_cash": quote.get("total_cash"), "revenue_ttm": quote.get("total_revenue")}
                 if rec["price"] and quote.get("shares"):     # market value at the price actually used
                     overlay["market_cap"] = rec["price"] * quote["shares"]
                 fund = F.analyze(facts, price=rec["price"], shares_hint=quote.get("shares"), today=today,
                                  overlay=overlay, splits=splits.get(ysym))
                 raw = statements.get(ysym)
                 if raw and "error" not in fund:
-                    extra = N.statement_facts(raw, fund["latest_period_end"])
+                    # statements of the quote source for what the SEC data lacks: quarters it
+                    # does not have yet, a report missing in between, capital spending stated
+                    # under a tag of the company's own.  Kept only when it adds something.
+                    extra = N.statement_facts(raw, fund["latest_period_end"], F.period_boundaries(facts))
                     if extra:
-                        facts = dict(facts)
-                        facts.update(extra)
-                        fund2 = F.analyze(facts, price=rec["price"], shares_hint=quote.get("shares"), today=today,
+                        more = dict(facts)
+                        more.update(extra)
+                        fund2 = F.analyze(more, price=rec["price"], shares_hint=quote.get("shares"), today=today,
                                           overlay=overlay, splits=splits.get(ysym))
-                        if "error" not in fund2 and fund2["latest_period_end"] > fund["latest_period_end"]:
-                            fund = fund2
+                        if "error" not in fund2 and better(fund2, fund, needed(S.template_of(sector, m.get("sub")))):
+                            fund, facts = fund2, more
                             stats["supplemented"].append(sym)
                 rec["fund"] = fund
                 if "error" not in fund and df is not None and rec["price"]:
@@ -321,7 +355,8 @@ def export(r, spark=None):
         val["hist"] = r.get("hist_detail")
     out["val"] = val
     fund = {"period": f.get("latest_period_end"), "age_days": f.get("data_age_days"),
-            "source": f.get("latest_source"), "shares": mm(f.get("shares"))}
+            "source": f.get("latest_source"), "revenue_source": f.get("revenue_source"),
+            "gap_filled": bool(f.get("gap_filled")), "capex_source": f.get("capex_source"), "shares": mm(f.get("shares"))}
     for block in ("ttm", "profitability", "health", "growth", "quality"):
         fund[block] = pick_fields(f[block], FUND_KEYS[block])
     for k in MONEY_TTM:

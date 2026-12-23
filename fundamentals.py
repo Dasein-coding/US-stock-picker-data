@@ -71,6 +71,10 @@ FLOW = {
                      "ProceedsFromStockOptionsExercised"],
     "provisions": ["ProvisionForLoanLeaseAndOtherLosses", "ProvisionForLoanAndLeaseLosses",
                    "ProvisionForCreditLosses", "ProvisionForLoanLossesExpensed"],
+    # used only to rebuild revenue for companies that do not tag a revenue total
+    "total_costs": ["CostsAndExpenses"],
+    "net_interest_income": ["InterestIncomeExpenseNet", "InterestRevenueExpenseNet"],
+    "noninterest_income": ["NoninterestIncome"],
 }
 PER_SHARE = {
     "eps_diluted": ["EarningsPerShareDiluted", "EarningsPerShareBasic",
@@ -160,6 +164,9 @@ def engine_tags():
     return out
 
 
+# lines taken from the quote source even where the filings never state them (see supplement_ok)
+SUPPLEMENT_ALONE = ("capex", "revenue", "net_income", "cfo", "eps_diluted", "shares_diluted")
+
 DAY = dt.timedelta(days=1)
 YEAR_LO, YEAR_HI = 350, 381          # days in a "full year" period (52 or 53 weeks, leap years)
 QTR_LO, QTR_HI = 77, 120             # days in a single quarter (12 to 17 weeks)
@@ -217,6 +224,7 @@ class Flow(object):
         self.tag = {k: v[2] for k, v in direct.items()}
         self.filed = {k: v[1] for k, v in direct.items()}
         self.refiled = {k: (v[3] if len(v) > 3 else v[1]) for k, v in direct.items()}
+        self.form = {k: (v[4] if len(v) > 4 else "") for k, v in direct.items()}
         self.pieces = dict(self.direct)
         if additive:
             self.derive()
@@ -338,6 +346,9 @@ class Company(object):
         self.facts = facts or {}
         self.currency = currency or self.detect_currency()
         self.cache = {}
+        self.supplement = {}                         # line item -> "same" | "close" | "unchecked" | "differs"
+        self.unsupplemented = {}                     # line item -> its periods from the filings alone
+        self.units_fixed = {}                        # shares / EPS / net income -> periods put right
         self.splits = sorted((d if isinstance(d, dt.date) else to_date(str(d)[:10]), float(r))
                              for d, r in (splits or []) if r and float(r) > 0)
 
@@ -377,31 +388,268 @@ class Company(object):
         return units.get(want, [])
 
     # ---- flows -----------------------------------------------------------
+    def item(self, name):
+        """(candidate tags, kind of unit, additive?) of one flow item."""
+        if name in FLOW:
+            return FLOW[name], "money", True
+        if name in PER_SHARE:
+            return PER_SHARE[name], "per_share", True
+        return SHARE_FLOW[name], "shares", False
+
+    def sec_periods(self, name):
+        """{(start, end): (value, first filed, tag, last filed, form)} from the filings' own tags."""
+        if ("sec", name) not in self.cache:
+            tags, kind, _ = self.item(name)
+            direct = {}
+            for tag in tags:
+                self.take_rows(direct, tag, kind)
+            self.cache[("sec", name)] = direct
+        return self.cache[("sec", name)]
+
     def flow(self, name):
         if name in self.cache:
             return self.cache[name]
-        if name in FLOW:
-            tags, kind, additive = FLOW[name], "money", True
-        elif name in PER_SHARE:
-            tags, kind, additive = PER_SHARE[name], "per_share", True
-        else:
-            tags, kind, additive = SHARE_FLOW[name], "shares", False
-        direct = {}
-        for tag in list(tags) + ["yq:" + name]:      # "yq:" rows: supplement from the quote source
-            for row in self.rows(tag, kind):
-                if row[0] is None or row[2] is None:
-                    continue
-                k = (to_date(row[0]), to_date(row[1]))
-                if k[1] < k[0] or k in direct:
-                    continue                         # an earlier (preferred) tag has this period
-                value = float(row[2])
-                if kind != "money" and self.splits and not tag.startswith("yq:"):
-                    adj = self.split_factor(row[4] or row[5])
-                    value = value / adj if kind == "per_share" else value * adj
-                direct[k] = (value, row[5] or row[4] or "", tag, row[4] or row[5] or "")
+        _, kind, additive = self.item(name)
+        direct = dict(self.sec_periods(name))
+        if name in ("shares_diluted", "eps_diluted", "net_income"):
+            self.fix_units(name, direct)
+        if name == "revenue":
+            self.rebuild_revenue(direct)
+        # "yq:" rows: quarters from the quote source for periods the filings data lacks
+        if self.rows("yq:" + name, kind) and self.supplement_ok(name, direct, kind):
+            before = dict(direct)
+            # a period the filings give, stated or as a difference of two stated periods
+            # (the fourth quarter = full year - nine months), keeps the filings' figure
+            held = Flow(before, True).pieces if additive else before
+            self.take_rows(direct, "yq:" + name, kind, held)
+            if len(direct) > len(before):
+                self.unsupplemented[name] = before
         f = Flow(direct, additive)
         self.cache[name] = f
         return f
+
+    def sec_periods_recent(self, end, days=500):
+        """Names among the core items for which the filings have any period in the last `days`."""
+        out = set()
+        for n in ("revenue", "net_income", "cfo", "capex"):
+            if any(0 <= (end - k[1]).days <= days for k in self.sec_periods(n)):
+                out.add(n)
+        return out
+
+    def filled(self, name, end):
+        """True when the trailing figure of `name` at `end` exists only thanks to quarters from
+        the quote source (the filings alone do not give a complete year)."""
+        now = self.flow(name).ttm(end)               # builds the item (and notes what was added)
+        before = self.unsupplemented.get(name)
+        if before is None or now is None:
+            return False
+        return Flow(before, True).ttm(end) is None
+
+    # ---- unit errors -----------------------------------------------------
+    def unit_fixes(self):
+        """Figures that a filing states in the wrong unit.
+
+        Some filings give the share count in thousands or millions for some periods and in
+        single units for others; a few do the same with EPS or with net income.  Within one
+        period EPS x shares must be close to net income, so a gap of about 1,000x or
+        1,000,000x between them is a unit error.  Which of the three is off is read from the
+        company's own usual levels (medians over the periods where the three agree): the
+        figure that sits that same factor away from its usual level is the one corrected.
+        A share count that cannot be checked this way but lies a thousand or a million times
+        away from the usual level is corrected as well; one that is far off without a unit
+        explaining it is dropped, as is an EPS above 5,000 in absolute terms.
+
+        Returns {"shares_diluted": {period: factor or None}, "eps_diluted": {...},
+        "net_income": {...}}; None means: drop the figure."""
+        if "units" in self.cache:
+            return self.cache["units"]
+        ni, eps, sh = (self.sec_periods(n) for n in ("net_income", "eps_diluted", "shares_diluted"))
+
+        def gap(k):
+            """log10 of EPS x shares / net income for one period (0 = they agree)."""
+            if k not in ni or k not in eps:
+                return None
+            a, b, c = eps[k][0], sh[k][0], ni[k][0]
+            if abs(a) < 0.02 or b <= 0 or a * c <= 0:
+                return None
+            return math.log10(a * b / c)
+
+        def middle(vals):
+            vals = sorted(vals)
+            return vals[len(vals) // 2] if len(vals) >= 4 else None
+
+        gaps = {k: gap(k) for k in sh}
+        agree = [k for k, g in gaps.items() if g is not None and abs(g) <= 0.3]
+        usual = middle(sh[k][0] for k in agree)
+        usual_eps = middle(abs(eps[k][0]) for k in agree)
+        fix = {"shares_diluted": {}, "eps_diluted": {}, "net_income": {}}
+        for k, g in gaps.items():
+            if g is None:
+                continue
+            n = int(round(g / 3.0))
+            if n == 0 or abs(g - 3 * n) > 0.3:
+                continue                             # they agree, or differ for another reason
+            if not usual:                            # too little history to tell: go by the EPS
+                which = "shares_diluted" if abs(eps[k][0]) <= 5000 else "eps_diluted"
+            else:
+                d = math.log10(sh[k][0] / usual)
+                e = math.log10(abs(eps[k][0]) / usual_eps)
+                if abs(d - 3 * n) <= 0.7:
+                    which = "shares_diluted"         # the count is off its usual level by that factor
+                elif abs(d) > 0.7:
+                    continue                         # the count is off by something else: leave it
+                elif abs(eps[k][0]) > 5000 or abs(e - 3 * n) <= 1.0:
+                    which = "eps_diluted"            # the count is where it always is, the EPS is not
+                elif abs(e) <= 1.5:
+                    which = "net_income"             # count and EPS are both as usual: profit is off
+                else:
+                    continue
+            fix[which][k] = 1000.0 ** (n if which == "net_income" else -n)
+        if usual:
+            for k in sh:
+                if k in fix["shares_diluted"]:
+                    continue
+                v = sh[k][0]
+                if v <= 0:
+                    fix["shares_diluted"][k] = None
+                    continue
+                d = math.log10(v / usual)
+                if abs(d) <= 2.3:                    # within 200x: splits and buybacks, not units
+                    continue
+                # without the check against profit only a count that lands right on the usual
+                # level is taken for a unit error (a shell with 1,000 shares before a listing is not)
+                n = int(round(d / 3.0))
+                fix["shares_diluted"][k] = 1000.0 ** -n if n and abs(d - 3 * n) <= 0.15 else None
+        for k in eps:
+            if k not in fix["eps_diluted"] and abs(eps[k][0]) > 5000:
+                fix["eps_diluted"][k] = None
+        self.cache["units"] = fix
+        return fix
+
+    def fix_units(self, name, direct):
+        fixes = self.unit_fixes()[name]
+        for k, factor in fixes.items():
+            if k not in direct:
+                continue
+            if factor is None:
+                del direct[k]
+            else:
+                direct[k] = (direct[k][0] * factor,) + tuple(direct[k][1:])
+        self.units_fixed[name] = len(fixes)
+
+    def take_rows(self, direct, tag, kind, held=()):
+        """Add the periods of one tag that no earlier (preferred) tag has.
+
+        held: periods the filings already cover (supplement rows only).  A supplement period
+        is skipped when the filings have the same period, also when its dates are a few days
+        off (same end within 10 days and same length within 20)."""
+        near = {}
+        for k in held:
+            near.setdefault((k[1].year, k[1].month), []).append(k)
+        for row in self.rows(tag, kind):
+            if row[0] is None or row[2] is None:
+                continue
+            k = (to_date(row[0]), to_date(row[1]))
+            if k[1] < k[0] or k in direct or k in held:
+                continue
+            if held:
+                y, m = k[1].year, k[1].month
+                around = near.get((y, m), []) + near.get((y, m - 1) if m > 1 else (y - 1, 12), []) \
+                    + near.get((y, m + 1) if m < 12 else (y + 1, 1), [])
+                if any(abs((h[1] - k[1]).days) <= 10 and abs(length(*h) - length(*k)) <= 20 for h in around):
+                    continue
+            value = float(row[2])
+            if kind != "money" and self.splits and not tag.startswith("yq:"):
+                adj = self.split_factor(row[4] or row[5])
+                value = value / adj if kind == "per_share" else value * adj
+            direct[k] = (value, row[5] or row[4] or "", tag, row[4] or row[5] or "", row[3] or "")
+
+    def supplement_ok(self, name, direct, kind):
+        """May the quote source's quarters be joined to the filings for this line item?
+
+        Only where both mean the same thing.  The quote source states some lines on its own
+        definition - its "cost of revenue" of a health insurer is seven times the cost line
+        in the filings - and one such quarter joined to three quarters from the filings gives
+        a figure that means nothing.  So the quarters both sources have ("yc:" rows = every
+        period of the quote source) are compared: the item is supplemented when the typical
+        (median) difference is at most 25%.  Measured on real data the two are identical for
+        profit, cash flow, EPS and share counts, a few per cent apart for some depreciation
+        and interest lines (a slightly different scope), and far apart only where the
+        definition is another one."""
+        diffs = []
+        check = self.rows("yc:" + name, kind)
+        if direct and check:
+            # money items: quarters derived from year-to-date figures count as well (exact);
+            # per-share items and share counts: only quarters stated in the filings
+            base = Flow(dict(direct), kind == "money")
+            yearly = base.annual()
+            for row in check:
+                if row[0] is None or row[2] is None:
+                    continue
+                start, end = to_date(row[0]), to_date(row[1])
+                if length(start, end) <= QTR_HI:
+                    q, _ = base.quarter(end, 6)
+                else:                                # a fiscal year of the source's annual table
+                    close = [e for e in yearly if abs((e - end).days) <= 6]
+                    q = yearly[min(close, key=lambda e: abs((e - end).days))] if close else None
+                if q is None:
+                    continue
+                v = float(row[2])
+                top = max(abs(v), abs(q))
+                diffs.append(abs(v - q) / top if top > 0 else 0.0)
+        if diffs:
+            diffs.sort()
+            typical = diffs[len(diffs) // 2]
+            verdict = "same" if typical <= 0.03 else ("close" if typical <= 0.25 else "differs")
+        else:
+            verdict = "unchecked"
+        self.supplement[name] = verdict
+        # nothing to compare with (the filings never state the line): only the figures a company
+        # cannot be judged without are taken on trust; for the rest the engine's own fallbacks
+        # stay in place, so that a company's figures keep one definition over time
+        return verdict in ("same", "close") or (verdict == "unchecked" and name in SUPPLEMENT_ALONE)
+
+    def rebuild_revenue(self, direct):
+        """Fill periods without a revenue figure from identities of the income statement.
+
+        Banks: net interest income plus non-interest income is what a bank's revenue is, so it
+        fills missing periods and replaces a tagged value far below it (a stray component).
+
+        Others: total costs and expenses plus pre-tax profit.  That equals revenue only on a
+        single-step statement with nothing between the two (a gain on a sale or interest income
+        would be counted as revenue), so it is used in two cases only: the company has tagged
+        no revenue for five years (oil and gas producers that head the statement "revenues and
+        other"), or the identity is confirmed on the company's own figures - over the last five
+        years, on the periods that have both, it matches the tagged revenue within 5% at least
+        seven times out of ten.  Then it also replaces a stray tagged value."""
+        self.revenue_rebuilt = 0
+        tagged = dict(direct)
+
+        def rebuilt(a, b):
+            fa, fb = self.sec_periods(a), self.sec_periods(b)
+            return {k: (fa[k][0] + fb[k][0], max(fa[k][1], fb[k][1]), max(fa[k][3], fb[k][3]), fa[k][4])
+                    for k in fa if k in fb and fa[k][0] + fb[k][0] > 0}
+
+        def use(values, label):
+            for k, (total, filed, refiled, form) in values.items():
+                have = direct.get(k)
+                if have is None or have[0] < 0.2 * total:
+                    direct[k] = (total, filed, label, refiled, form)
+                    self.revenue_rebuilt += 1
+
+        bank = rebuilt("net_interest_income", "noninterest_income")
+        if bank:
+            use(bank, "derived:interest+fees")
+            return
+        costs = rebuilt("total_costs", "pretax_income")
+        if not costs:
+            return
+        latest = max(k[1] for k in costs)
+        recent = [k for k in tagged if (latest - k[1]).days <= 1830]
+        both = [k for k in recent if k in costs]
+        confirmed = len(both) >= 3 and sum(1 for k in both if abs(tagged[k][0] - costs[k][0]) <= 0.05 * costs[k][0]) >= 0.7 * len(both)
+        if not recent or confirmed:
+            use(costs, "derived:costs+pretax")
 
     def latest_end(self):
         """End date of the most recent reported period."""
@@ -410,11 +658,20 @@ class Company(object):
         return max(ends) if ends else None
 
     def fiscal_years(self):
-        """Fiscal year end dates (ascending)."""
-        votes = {}
+        """Fiscal year end dates (ascending).
+
+        Some companies also print "twelve months ended" columns in their quarterly reports;
+        those are year-long periods but not fiscal years, so periods whose latest filing is a
+        quarterly report do not count (unless the company has nothing else)."""
+        votes, strict = {}, {}
         for n in ("net_income", "revenue", "cfo", "pretax_income", "operating_income"):
-            for e in self.flow(n).annual():
-                votes[e] = votes.get(e, 0) + 1
+            f = self.flow(n)
+            for (s, e) in f.direct:
+                if YEAR_LO <= length(s, e) <= YEAR_HI:
+                    votes[e] = votes.get(e, 0) + 1
+                    if not str(f.form.get((s, e)) or "").upper().startswith("10-Q"):
+                        strict[e] = strict.get(e, 0) + 1
+        votes = strict or votes
         out = []
         for e in sorted(votes):
             if out and (e - out[-1]).days < 200:     # the same year end reported twice
@@ -442,18 +699,64 @@ class Company(object):
             tags, kind = SHARE_STOCK[name], "shares"
         out, used = {}, {}
         for tag in list(tags) + ["yq:" + name]:
+            extra = tag.startswith("yq:")
             for row in self.rows(tag, kind):
                 if row[0] is not None or row[2] is None:
                     continue
                 d = to_date(row[1])
+                if extra and self.has_balance_sheet(d):
+                    continue                         # the source's balance sheet only where the filings have none
                 if d not in out:
                     out[d] = float(row[2])
-                    if kind == "shares" and self.splits and not tag.startswith("yq:"):
+                    if kind == "shares" and self.splits and not extra:
                         out[d] *= self.split_factor(row[4] or row[5])
                     used[d] = tag
         self.cache[("s", name)] = out
         self.cache[("tag", name)] = used
         return out
+
+    def restatement_gap(self, end, days=460):
+        """How far the revenue periods of the last `days` are from adding up (0 = they add up).
+
+        After a spin-off or the sale of a business a company restates the periods of the current
+        report and its comparatives, but not the reports filed before.  A year-to-date figure then
+        no longer equals the earlier year-to-date plus the quarter, and the trailing year built
+        from "this year to date + last full year - last year to date" mixes the old and the new
+        scope.  Returns the largest relative gap found, None when nothing can be checked."""
+        sec = self.sec_periods("revenue")
+        by_end = {}
+        for (s, e), v in sec.items():
+            if 0 <= (end - e).days <= days:
+                by_end.setdefault(e, []).append((s, v[0]))
+        worst = None
+        for e, lst in by_end.items():
+            quarter = [(s, v) for s, v in lst if QTR_LO <= length(s, e) <= QTR_HI]
+            if not quarter:
+                continue
+            q_start, q = quarter[0]
+            for s, ytd in lst:
+                if not 150 <= length(s, e) <= 300:   # two or three quarters to date
+                    continue
+                earlier = sec.get((s, q_start - DAY))
+                if earlier is None or not ytd:
+                    continue
+                gap = abs(ytd - (earlier[0] + q)) / abs(ytd)
+                worst = gap if worst is None else max(worst, gap)
+        return worst
+
+    def has_balance_sheet(self, date, tolerance=10):
+        """Do the filings give a balance sheet (total assets or equity) for this date?"""
+        if "balance_dates" not in self.cache:
+            dates = set()
+            for name in ("total_assets", "equity"):
+                for tag in STOCK[name]:
+                    for row in self.rows(tag, "money"):
+                        if row[0] is None and row[2] is not None:
+                            dates.add(to_date(row[1]))
+            self.cache["balance_dates"] = sorted(dates)
+        dates = self.cache["balance_dates"]
+        i = bisect.bisect_left(dates, date - dt.timedelta(days=tolerance))
+        return i < len(dates) and dates[i] <= date + dt.timedelta(days=tolerance)
 
     def tag_at(self, name, date, tolerance=10):
         """Name of the tag that supplies `name` at `date` ("" when there is none)."""
@@ -614,6 +917,26 @@ class Company(object):
 # --------------------------------------------------------------------------
 # Ratios
 # --------------------------------------------------------------------------
+def period_boundaries(facts):
+    """Dates on which the reporting periods of the filings end (ISO strings).  The quote source
+    moves period ends to the month end; its periods are put back on these dates before they
+    are joined to the filings (normalize.statement_facts).
+
+    A date counts when at least two periods of the main lines end on it, or at least three
+    start the day after it (that is how the end of a period shows whose own report is missing
+    from the data).  A single stray date - a filing that states one figure for June to May
+    instead of the 52 weeks - is not a period end of the company."""
+    co = Company(facts)
+    ends, starts = {}, {}
+    for n in ("net_income", "revenue", "cfo", "pretax_income"):
+        for (s, e) in co.sec_periods(n):
+            if length(s, e) <= YEAR_HI:
+                ends[e] = ends.get(e, 0) + 1
+                starts[s - DAY] = starts.get(s - DAY, 0) + 1
+    out = {d for d, n in ends.items() if n >= 2} | {d for d, n in starts.items() if n >= 3}
+    return sorted(d.isoformat() for d in out)
+
+
 def growth(new, old):
     if new is None or old is None or old <= 0:
         return None
@@ -872,6 +1195,14 @@ def analyze(facts, price=None, shares_hint=None, today=None, overlay=None, split
     # where the newest period comes from ("quote" = supplemented, see normalize.statement_facts)
     newest = [co.flow(n).tag.get(k, "") for n in ("net_income", "revenue") for k in co.flow(n).direct if k[1] == end]
     out["latest_source"] = "quote" if newest and all(t.startswith("yq:") for t in newest) else "sec"
+    # an earlier report missing from the filings data and taken from the quote source instead
+    # trailing figures that exist only thanks to the quote source's statements: a report missing
+    # in the middle of the filings data (the item is there in other recent periods), or a line
+    # the company states under a tag of its own (no recent period in the filings data at all)
+    recent = co.sec_periods_recent(end)
+    patched = [n for n in ("net_income", "revenue", "cfo") if co.filled(n, end)]
+    out["gap_filled"] = out["latest_source"] == "sec" and any(n in recent for n in patched)
+    out["capex_source"] = "quote" if co.filled("capex", end) else "sec"
 
     # ---- annual history
     snaps = [year_snapshot(co, e) for e in fys[-11:]]
@@ -884,6 +1215,15 @@ def analyze(facts, price=None, shares_hint=None, today=None, overlay=None, split
 
     # ---- trailing twelve months, now and one year earlier
     t = ttm_block(co, end)
+    out["revenue_source"] = "sec" if not getattr(co, "revenue_rebuilt", 0) else "sec, rebuilt from other lines"
+    quoted = overlay.get("revenue_ttm")
+    if quoted and (t["revenue"] is None or 0 <= t["revenue"] < float(quoted) / 3.0):
+        # no revenue in the filings data, or a figure under a third of what the quote source
+        # shows: a tagged component (fee income of a landlord, say) instead of the total
+        t["revenue"] = float(quoted)
+        out["revenue_source"] = "quote"
+    elif "revenue" in patched and "revenue" not in recent:
+        out["revenue_source"] = "quote"              # no revenue tag at all: the source's own quarters
     out["ttm"] = t
     prior_end = co.year_ago("net_income", end) or co.year_ago("revenue", end) or co.year_ago("cfo", end)
     if prior_end is not None:
@@ -1086,6 +1426,11 @@ def analyze(facts, price=None, shares_hint=None, today=None, overlay=None, split
     out["coverage"] = {k: t[k] is not None for k in ("revenue", "ebit", "net_income", "cfo")}
     out["coverage"].update({"debt": b["debt"] is not None, "cash": b["cash"] is not None,
                             "equity": b["equity_all"] is not None, "shares": shares is not None})
+    out["restatement_gap"] = co.restatement_gap(end)
+    if co.supplement:                            # which lines the quote source could supply
+        out["supplement"] = dict(co.supplement)
+    if any(co.units_fixed.values()):                 # periods with share counts / EPS in a wrong unit
+        out["unit_fixes"] = {k: v for k, v in co.units_fixed.items() if v}
     return out
 
 
