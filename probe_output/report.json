@@ -1,0 +1,1122 @@
+{
+ "started_utc": "2026-12-23 09:08:40",
+ "repo": "Dasein-coding/US-stock-picker-data",
+ "python": "3.13.18",
+ "versions": {
+  "pandas": "3.1.2",
+  "numpy": "2.5.5",
+  "requests": "2.34.2",
+  "yfinance": "1.9.0",
+  "lxml": "6.2.1",
+  "curl_cffi": "0.17.1"
+ },
+ "sec_user_agent_set": true,
+ "stages": {
+  "universe": {
+   "status": "partial",
+   "counts": {
+    "sp500": 503,
+    "sp100": 101,
+    "dow": 30
+   },
+   "union": 503,
+   "sources": {
+    "sp500": {
+     "source": "wikipedia",
+     "count": 503,
+     "meta": {
+      "table": 0,
+      "columns": [
+       "Symbol",
+       "Security",
+       "GICS Sector",
+       "GICS Sub-Industry",
+       "Headquarters Location",
+       "Date added",
+       "CIK",
+       "Founded"
+      ]
+     }
+    },
+    "ndx": {
+     "source": "wikipedia",
+     "error": "table not found",
+     "tables_seen": [
+      {
+       "table": 0,
+       "rows": 11,
+       "columns": [
+        "0",
+        "1"
+       ]
+      },
+      {
+       "table": 1,
+       "rows": 2,
+       "columns": [
+        "Category",
+        "All-Time Highs",
+        "All-Time Highs.1"
+       ]
+      },
+      {
+       "table": 2,
+       "rows": 41,
+       "columns": [
+        "Year",
+        "Closing level",
+        "Change in Index in Points",
+        "Change in Index in %"
+       ]
+      },
+      {
+       "table": 3,
+       "rows": 31,
+       "columns": [
+        "Milestone (closing)",
+        "Date of Record (closing)",
+        "Trading Days"
+       ]
+      },
+      {
+       "table": 4,
+       "rows": 3,
+       "columns": [
+        "Milestone (closing)",
+        "Date of Record (closing)",
+        "Trading Days"
+       ]
+      },
+      {
+       "table": 5,
+       "rows": 1,
+       "columns": [
+        "vteList of NASDAQ-100 companies",
+        "vteList of NASDAQ-100 companies.1"
+       ]
+      },
+      {
+       "table": 6,
+       "rows": 4,
+       "columns": [
+        "vteNasdaq, Inc.",
+        "vteNasdaq, Inc..1",
+        "vteNasdaq, Inc..2"
+       ]
+      },
+      {
+       "table": 7,
+       "rows": 34,
+       "columns": [
+        "vteStock market indices",
+        "vteStock market indices.1"
+       ]
+      },
+      {
+       "table": 8,
+       "rows": 2,
+       "columns": [
+        "0",
+        "1"
+       ]
+      },
+      {
+       "table": 9,
+       "rows": 4,
+       "columns": [
+        "0",
+        "1"
+       ]
+      },
+      {
+       "table": 10,
+       "rows": 5,
+       "columns": [
+        "0",
+        "1"
+       ]
+      },
+      {
+       "table": 11,
+       "rows": 5,
+       "columns": [
+        "0",
+        "1"
+       ]
+      },
+      {
+       "table": 12,
+       "rows": 2,
+       "columns": [
+        "0",
+        "1"
+       ]
+      },
+      {
+       "table": 13,
+       "rows": 3,
+       "columns": [
+        "0",
+        "1"
+       ]
+      },
+      {
+       "table": 14,
+       "rows": 5,
+       "columns": [
+        "0",
+        "1"
+       ]
+      },
+      {
+       "table": 15,
+       "rows": 2,
+       "columns": [
+        "0",
+        "1"
+       ]
+      },
+      {
+       "table": 16,
+       "rows": 1,
+       "columns": [
+        "vteMajor United States stock market indices",
+        "vteMajor United States stock market indices.1"
+       ]
+      },
+      {
+       "table": 17,
+       "rows": 8,
+       "columns": [
+        "vteMajor stock market indices of the Americas",
+        "vteMajor stock market indices of the Americas.1"
+       ]
+      }
+     ]
+    },
+    "dow": {
+     "source": "wikipedia",
+     "error": "table not found",
+     "tables_seen": [
+      {
+       "table": 0,
+       "rows": 10,
+       "columns": [
+        "0",
+        "1"
+       ]
+      },
+      {
+       "table": 1,
+       "rows": 131,
+       "columns": [
+        "Year",
+        "Closing value",
+        "Net change",
+        "Percentage change"
+       ]
+      },
+      {
+       "table": 2,
+       "rows": 1,
+       "columns": [
+        "vteComponents of the Dow Jones Industrial Average",
+        "vteComponents of the Dow Jones Industrial Average.1"
+       ]
+      },
+      {
+       "table": 3,
+       "rows": 8,
+       "columns": [
+        "vteMajor stock market indices of the Americas",
+        "vteMajor stock market indices of the Americas.1"
+       ]
+      },
+      {
+       "table": 4,
+       "rows": 34,
+       "columns": [
+        "vteStock market indices",
+        "vteStock market indices.1"
+       ]
+      },
+      {
+       "table": 5,
+       "rows": 2,
+       "columns": [
+        "0",
+        "1"
+       ]
+      },
+      {
+       "table": 6,
+       "rows": 4,
+       "columns": [
+        "0",
+        "1"
+       ]
+      },
+      {
+       "table": 7,
+       "rows": 5,
+       "columns": [
+        "0",
+        "1"
+       ]
+      },
+      {
+       "table": 8,
+       "rows": 5,
+       "columns": [
+        "0",
+        "1"
+       ]
+      },
+      {
+       "table": 9,
+       "rows": 2,
+       "columns": [
+        "0",
+        "1"
+       ]
+      },
+      {
+       "table": 10,
+       "rows": 3,
+       "columns": [
+        "0",
+        "1"
+       ]
+      },
+      {
+       "table": 11,
+       "rows": 5,
+       "columns": [
+        "0",
+        "1"
+       ]
+      },
+      {
+       "table": 12,
+       "rows": 2,
+       "columns": [
+        "0",
+        "1"
+       ]
+      },
+      {
+       "table": 13,
+       "rows": 55,
+       "columns": [
+        "vteNews Corp",
+        "vteNews Corp.1",
+        "Unnamed: 2"
+       ]
+      },
+      {
+       "table": 14,
+       "rows": 2,
+       "columns": [
+        "vteDow Jones & Company",
+        "vteDow Jones & Company.1"
+       ]
+      },
+      {
+       "table": 15,
+       "rows": 6,
+       "columns": [
+        "vteHarperCollins",
+        "vteHarperCollins.1"
+       ]
+      },
+      {
+       "table": 16,
+       "rows": 27,
+       "columns": [
+        "vteNews Corp Australia",
+        "vteNews Corp Australia.1"
+       ]
+      },
+      {
+       "table": 17,
+       "rows": 10,
+       "columns": [
+        "0",
+        "1"
+       ]
+      },
+      {
+       "table": 18,
+       "rows": 2,
+       "columns": [
+        "0",
+        "1"
+       ]
+      },
+      {
+       "table": 19,
+       "rows": 4,
+       "columns": [
+        "vteNews Corp Australia community newspapers",
+        "vteNews Corp Australia community newspapers.1"
+       ]
+      },
+      {
+       "table": 20,
+       "rows": 11,
+       "columns": [
+        "vteNews24",
+        "vteNews24.1"
+       ]
+      },
+      {
+       "table": 21,
+       "rows": 2,
+       "columns": [
+        "0",
+        "1"
+       ]
+      },
+      {
+       "table": 22,
+       "rows": 6,
+       "columns": [
+        "vteNews24 programming",
+        "vteNews24 programming.1"
+       ]
+      },
+      {
+       "table": 23,
+       "rows": 2,
+       "columns": [
+        "0",
+        "1"
+       ]
+      },
+      {
+       "table": 24,
+       "rows": 2,
+       "columns": [
+        "0",
+        "1"
+       ]
+      },
+      {
+       "table": 25,
+       "rows": 10,
+       "columns": [
+        "vteNews UK",
+        "vteNews UK.1",
+        "vteNews UK.2"
+       ]
+      },
+      {
+       "table": 26,
+       "rows": 5,
+       "columns": [
+        "0",
+        "1"
+       ]
+      },
+      {
+       "table": 27,
+       "rows": 1,
+       "columns": [
+        "0",
+        "1"
+       ]
+      },
+      {
+       "table": 28,
+       "rows": 3,
+       "columns": [
+        "Authority control databases",
+        "Authority control databases.1"
+       ]
+      }
+     ]
+    },
+    "sp100": {
+     "source": "wikipedia",
+     "count": 101,
+     "meta": {
+      "table": 2,
+      "columns": [
+       "Symbol",
+       "Name",
+       "Sector"
+      ]
+     }
+    },
+    "ndx_nasdaq_api": {
+     "error": "GET https://api.nasdaq.com/api/quote/list-type/nasdaq100 -> ReadTimeout: HTTPSConnectionPool(host='api.nasdaq.com', port=443): Read timed out. (read timeout=25)"
+    },
+    "dow_fallback": {
+     "source": "hard-coded list, may be out of date"
+    }
+   },
+   "error": "could not read: ndx",
+   "seconds": 53.5
+  },
+  "edgar": {
+   "status": "ok",
+   "ticker_map_size": 10314,
+   "companies": 500,
+   "unmapped": [],
+   "facts_ok": 500,
+   "facts_failed": 0,
+   "submissions_ok": 500,
+   "failures": [],
+   "stopped_early": null,
+   "shards": 7,
+   "avg_source_mb": 3.84,
+   "output_mb": 15.66,
+   "seconds": 167.2
+  },
+  "prices": {
+   "status": "ok",
+   "asked": 521,
+   "got": 521,
+   "recovered_on_retry": 0,
+   "missing": [],
+   "chunks": [
+    {
+     "start": 0,
+     "asked": 60,
+     "got": 60,
+     "seconds": 2.1,
+     "error": null
+    },
+    {
+     "start": 60,
+     "asked": 60,
+     "got": 60,
+     "seconds": 2.0,
+     "error": null
+    },
+    {
+     "start": 120,
+     "asked": 60,
+     "got": 60,
+     "seconds": 2.0,
+     "error": null
+    },
+    {
+     "start": 180,
+     "asked": 60,
+     "got": 60,
+     "seconds": 2.0,
+     "error": null
+    },
+    {
+     "start": 240,
+     "asked": 60,
+     "got": 60,
+     "seconds": 2.1,
+     "error": null
+    },
+    {
+     "start": 300,
+     "asked": 60,
+     "got": 60,
+     "seconds": 2.0,
+     "error": null
+    },
+    {
+     "start": 360,
+     "asked": 60,
+     "got": 60,
+     "seconds": 2.0,
+     "error": null
+    },
+    {
+     "start": 420,
+     "asked": 60,
+     "got": 60,
+     "seconds": 2.0,
+     "error": null
+    },
+    {
+     "start": 480,
+     "asked": 41,
+     "got": 41,
+     "seconds": 1.4,
+     "error": null
+    }
+   ],
+   "rows": 259095,
+   "first_date": "2024-12-23",
+   "last_date": "2026-12-23",
+   "output_mb": 5.13,
+   "median_days_per_symbol": 500.0,
+   "seconds": 56.2
+  },
+  "yahoo_samples": {
+   "status": "ok",
+   "by_symbol": {
+    "AAPL": {
+     "info": "ok:188",
+     "fast_info": "ok:20",
+     "calendar": "ok:10",
+     "earnings_dates": "ok:12",
+     "earnings_estimate": "ok:4",
+     "revenue_estimate": "ok:4",
+     "earnings_history": "ok:4",
+     "eps_trend": "ok:4",
+     "eps_revisions": "ok:4",
+     "growth_estimates": "ok:5",
+     "analyst_price_targets": "ok:5",
+     "recommendations": "ok:4",
+     "recommendations_summary": "ok:4",
+     "upgrades_downgrades": "ok:970",
+     "insider_transactions": "ok:95",
+     "insider_purchases": "ok:7",
+     "major_holders": "ok:4",
+     "institutional_holders": "ok:10",
+     "income_stmt": "ok:39",
+     "quarterly_income_stmt": "ok:33",
+     "ttm_income_stmt": "ok:33",
+     "balance_sheet": "ok:72",
+     "quarterly_balance_sheet": "ok:66",
+     "cashflow": "ok:51",
+     "quarterly_cashflow": "ok:46",
+     "ttm_cashflow": "ok:45",
+     "valuation": "ok:9",
+     "sec_filings": "ok:83",
+     "news": "ok:10"
+    },
+    "MSFT": {
+     "info": "ok:187",
+     "fast_info": "ok:20",
+     "calendar": "ok:10",
+     "earnings_dates": "ok:12",
+     "earnings_estimate": "ok:4",
+     "revenue_estimate": "ok:4",
+     "earnings_history": "ok:4",
+     "eps_trend": "ok:4",
+     "eps_revisions": "ok:4",
+     "growth_estimates": "ok:5",
+     "analyst_price_targets": "ok:5",
+     "recommendations": "ok:4",
+     "recommendations_summary": "ok:4",
+     "upgrades_downgrades": "ok:955",
+     "insider_transactions": "ok:85",
+     "insider_purchases": "ok:7",
+     "major_holders": "ok:4",
+     "institutional_holders": "ok:10",
+     "income_stmt": "ok:47",
+     "quarterly_income_stmt": "ok:47",
+     "ttm_income_stmt": "ok:47",
+     "balance_sheet": "ok:79",
+     "quarterly_balance_sheet": "ok:79",
+     "cashflow": "ok:59",
+     "quarterly_cashflow": "ok:60",
+     "ttm_cashflow": "ok:56",
+     "valuation": "ok:9",
+     "sec_filings": "ok:93",
+     "news": "ok:10"
+    },
+    "NVDA": {
+     "info": "ok:189",
+     "fast_info": "ok:20",
+     "calendar": "ok:10",
+     "earnings_dates": "ok:12",
+     "earnings_estimate": "ok:4",
+     "revenue_estimate": "ok:4",
+     "earnings_history": "ok:4",
+     "eps_trend": "ok:4",
+     "eps_revisions": "ok:4",
+     "growth_estimates": "ok:5",
+     "analyst_price_targets": "ok:5",
+     "recommendations": "ok:4",
+     "recommendations_summary": "ok:4",
+     "upgrades_downgrades": "ok:977",
+     "insider_transactions": "ok:150",
+     "insider_purchases": "ok:7",
+     "major_holders": "ok:4",
+     "institutional_holders": "ok:10",
+     "income_stmt": "ok:43",
+     "quarterly_income_stmt": "ok:42",
+     "ttm_income_stmt": "ok:34",
+     "balance_sheet": "ok:80",
+     "quarterly_balance_sheet": "ok:78",
+     "cashflow": "ok:56",
+     "quarterly_cashflow": "ok:49",
+     "ttm_cashflow": "ok:47",
+     "valuation": "ok:9",
+     "sec_filings": "ok:86",
+     "news": "ok:10"
+    },
+    "JPM": {
+     "info": "ok:181",
+     "fast_info": "ok:20",
+     "calendar": "ok:10",
+     "earnings_dates": "ok:12",
+     "earnings_estimate": "ok:4",
+     "revenue_estimate": "ok:4",
+     "earnings_history": "ok:4",
+     "eps_trend": "ok:4",
+     "eps_revisions": "ok:4",
+     "growth_estimates": "ok:5",
+     "analyst_price_targets": "ok:5",
+     "recommendations": "ok:4",
+     "recommendations_summary": "ok:4",
+     "upgrades_downgrades": "ok:455",
+     "insider_transactions": "ok:150",
+     "insider_purchases": "ok:7",
+     "major_holders": "ok:4",
+     "institutional_holders": "ok:10",
+     "income_stmt": "ok:38",
+     "quarterly_income_stmt": "ok:39",
+     "ttm_income_stmt": "ok:38",
+     "balance_sheet": "ok:50",
+     "quarterly_balance_sheet": "ok:50",
+     "cashflow": "ok:52",
+     "quarterly_cashflow": "ok:50",
+     "ttm_cashflow": "ok:49",
+     "valuation": "ok:9",
+     "sec_filings": "ok:67",
+     "news": "ok:10"
+    },
+    "BRK-B": {
+     "info": "ok:176",
+     "fast_info": "ok:20",
+     "calendar": "ok:8",
+     "earnings_dates": "ok:12",
+     "earnings_estimate": "ok:4",
+     "revenue_estimate": "ok:4",
+     "earnings_history": "ok:4",
+     "eps_trend": "ok:4",
+     "eps_revisions": "ok:4",
+     "growth_estimates": "ok:5",
+     "analyst_price_targets": "ok:5",
+     "recommendations": "ok:4",
+     "recommendations_summary": "ok:4",
+     "upgrades_downgrades": "ok:24",
+     "insider_transactions": "ok:32",
+     "insider_purchases": "ok:7",
+     "major_holders": "ok:4",
+     "institutional_holders": "ok:10",
+     "income_stmt": "ok:40",
+     "quarterly_income_stmt": "ok:35",
+     "ttm_income_stmt": "ok:35",
+     "balance_sheet": "ok:50",
+     "quarterly_balance_sheet": "ok:50",
+     "cashflow": "ok:50",
+     "quarterly_cashflow": "ok:48",
+     "ttm_cashflow": "ok:46",
+     "valuation": "ok:9",
+     "sec_filings": "empty",
+     "news": "ok:10"
+    },
+    "XOM": {
+     "info": "ok:184",
+     "fast_info": "ok:20",
+     "calendar": "ok:10",
+     "earnings_dates": "ok:12",
+     "earnings_estimate": "ok:4",
+     "revenue_estimate": "ok:4",
+     "earnings_history": "ok:4",
+     "eps_trend": "ok:4",
+     "eps_revisions": "ok:4",
+     "growth_estimates": "ok:5",
+     "analyst_price_targets": "ok:5",
+     "recommendations": "ok:4",
+     "recommendations_summary": "ok:4",
+     "upgrades_downgrades": "ok:427",
+     "insider_transactions": "ok:58",
+     "insider_purchases": "ok:7",
+     "major_holders": "ok:4",
+     "institutional_holders": "ok:10",
+     "income_stmt": "ok:42",
+     "quarterly_income_stmt": "ok:41",
+     "ttm_income_stmt": "ok:39",
+     "balance_sheet": "ok:72",
+     "quarterly_balance_sheet": "ok:73",
+     "cashflow": "ok:52",
+     "quarterly_cashflow": "ok:40",
+     "ttm_cashflow": "ok:40",
+     "valuation": "ok:9",
+     "sec_filings": "ok:170",
+     "news": "ok:10"
+    },
+    "UNH": {
+     "info": "ok:182",
+     "fast_info": "ok:20",
+     "calendar": "ok:10",
+     "earnings_dates": "ok:12",
+     "earnings_estimate": "ok:4",
+     "revenue_estimate": "ok:4",
+     "earnings_history": "ok:4",
+     "eps_trend": "ok:4",
+     "eps_revisions": "ok:4",
+     "growth_estimates": "ok:5",
+     "analyst_price_targets": "ok:5",
+     "recommendations": "ok:4",
+     "recommendations_summary": "ok:4",
+     "upgrades_downgrades": "ok:560",
+     "insider_transactions": "ok:150",
+     "insider_purchases": "ok:7",
+     "major_holders": "ok:4",
+     "institutional_holders": "ok:10",
+     "income_stmt": "ok:43",
+     "quarterly_income_stmt": "ok:42",
+     "ttm_income_stmt": "ok:42",
+     "balance_sheet": "ok:61",
+     "quarterly_balance_sheet": "ok:60",
+     "cashflow": "ok:56",
+     "quarterly_cashflow": "ok:55",
+     "ttm_cashflow": "ok:53",
+     "valuation": "ok:9",
+     "sec_filings": "ok:120",
+     "news": "ok:10"
+    },
+    "O": {
+     "info": "ok:184",
+     "fast_info": "ok:20",
+     "calendar": "ok:10",
+     "earnings_dates": "ok:12",
+     "earnings_estimate": "ok:4",
+     "revenue_estimate": "ok:4",
+     "earnings_history": "ok:4",
+     "eps_trend": "ok:4",
+     "eps_revisions": "ok:4",
+     "growth_estimates": "ok:5",
+     "analyst_price_targets": "ok:5",
+     "recommendations": "ok:4",
+     "recommendations_summary": "ok:4",
+     "upgrades_downgrades": "ok:222",
+     "insider_transactions": "ok:41",
+     "insider_purchases": "ok:7",
+     "major_holders": "ok:4",
+     "institutional_holders": "ok:10",
+     "income_stmt": "ok:54",
+     "quarterly_income_stmt": "ok:53",
+     "ttm_income_stmt": "ok:51",
+     "balance_sheet": "ok:72",
+     "quarterly_balance_sheet": "ok:69",
+     "cashflow": "ok:59",
+     "quarterly_cashflow": "ok:61",
+     "ttm_cashflow": "ok:56",
+     "valuation": "ok:9",
+     "sec_filings": "ok:137",
+     "news": "ok:10"
+    },
+    "NEE": {
+     "info": "ok:182",
+     "fast_info": "ok:20",
+     "calendar": "ok:10",
+     "earnings_dates": "ok:12",
+     "earnings_estimate": "ok:4",
+     "revenue_estimate": "ok:4",
+     "earnings_history": "ok:4",
+     "eps_trend": "ok:4",
+     "eps_revisions": "ok:4",
+     "growth_estimates": "ok:5",
+     "analyst_price_targets": "ok:5",
+     "recommendations": "ok:4",
+     "recommendations_summary": "ok:4",
+     "upgrades_downgrades": "ok:356",
+     "insider_transactions": "ok:76",
+     "insider_purchases": "ok:7",
+     "major_holders": "ok:4",
+     "institutional_holders": "ok:10",
+     "income_stmt": "ok:47",
+     "quarterly_income_stmt": "ok:49",
+     "ttm_income_stmt": "ok:46",
+     "balance_sheet": "ok:69",
+     "quarterly_balance_sheet": "ok:67",
+     "cashflow": "ok:55",
+     "quarterly_cashflow": "ok:51",
+     "ttm_cashflow": "ok:51",
+     "valuation": "ok:9",
+     "sec_filings": "ok:142",
+     "news": "ok:10"
+    },
+    "COST": {
+     "info": "ok:183",
+     "fast_info": "ok:20",
+     "calendar": "ok:10",
+     "earnings_dates": "ok:12",
+     "earnings_estimate": "ok:4",
+     "revenue_estimate": "ok:4",
+     "earnings_history": "ok:4",
+     "eps_trend": "ok:4",
+     "eps_revisions": "ok:4",
+     "growth_estimates": "ok:5",
+     "analyst_price_targets": "ok:5",
+     "recommendations": "ok:4",
+     "recommendations_summary": "ok:4",
+     "upgrades_downgrades": "ok:660",
+     "insider_transactions": "ok:100",
+     "insider_purchases": "ok:7",
+     "major_holders": "ok:4",
+     "institutional_holders": "ok:10",
+     "income_stmt": "ok:43",
+     "quarterly_income_stmt": "ok:41",
+     "ttm_income_stmt": "ok:40",
+     "balance_sheet": "ok:56",
+     "quarterly_balance_sheet": "ok:56",
+     "cashflow": "ok:51",
+     "quarterly_cashflow": "ok:46",
+     "ttm_cashflow": "ok:48",
+     "valuation": "ok:9",
+     "sec_filings": "ok:103",
+     "news": "ok:10"
+    },
+    "ASML": {
+     "info": "ok:180",
+     "fast_info": "ok:20",
+     "calendar": "ok:10",
+     "earnings_dates": "ok:12",
+     "earnings_estimate": "ok:4",
+     "revenue_estimate": "ok:4",
+     "earnings_history": "ok:4",
+     "eps_trend": "ok:4",
+     "eps_revisions": "ok:4",
+     "growth_estimates": "ok:5",
+     "analyst_price_targets": "ok:5",
+     "recommendations": "ok:4",
+     "recommendations_summary": "ok:4",
+     "upgrades_downgrades": "ok:155",
+     "insider_transactions": "empty",
+     "insider_purchases": "ok:7",
+     "major_holders": "ok:4",
+     "institutional_holders": "ok:10",
+     "income_stmt": "ok:45",
+     "quarterly_income_stmt": "ok:36",
+     "ttm_income_stmt": "ok:38",
+     "balance_sheet": "ok:82",
+     "quarterly_balance_sheet": "ok:84",
+     "cashflow": "ok:57",
+     "quarterly_cashflow": "ok:47",
+     "ttm_cashflow": "ok:56",
+     "valuation": "ok:9",
+     "sec_filings": "ok:41",
+     "news": "ok:10"
+    },
+    "PDD": {
+     "info": "ok:169",
+     "fast_info": "ok:20",
+     "calendar": "ok:8",
+     "earnings_dates": "ok:12",
+     "earnings_estimate": "ok:4",
+     "revenue_estimate": "ok:4",
+     "earnings_history": "ok:4",
+     "eps_trend": "ok:4",
+     "eps_revisions": "ok:4",
+     "growth_estimates": "ok:5",
+     "analyst_price_targets": "ok:5",
+     "recommendations": "ok:4",
+     "recommendations_summary": "ok:4",
+     "upgrades_downgrades": "ok:159",
+     "insider_transactions": "ok:5",
+     "insider_purchases": "ok:7",
+     "major_holders": "ok:4",
+     "institutional_holders": "ok:10",
+     "income_stmt": "ok:46",
+     "quarterly_income_stmt": "ok:44",
+     "ttm_income_stmt": "ok:42",
+     "balance_sheet": "ok:69",
+     "quarterly_balance_sheet": "ok:65",
+     "cashflow": "ok:60",
+     "quarterly_cashflow": "ok:8",
+     "ttm_cashflow": "ok:8",
+     "valuation": "ok:9",
+     "sec_filings": "ok:64",
+     "news": "ok:10"
+    }
+   },
+   "by_dataset": {
+    "info": {
+     "ok": 12,
+     "empty": 0,
+     "error": 0
+    },
+    "fast_info": {
+     "ok": 12,
+     "empty": 0,
+     "error": 0
+    },
+    "calendar": {
+     "ok": 12,
+     "empty": 0,
+     "error": 0
+    },
+    "earnings_dates": {
+     "ok": 12,
+     "empty": 0,
+     "error": 0
+    },
+    "earnings_estimate": {
+     "ok": 12,
+     "empty": 0,
+     "error": 0
+    },
+    "revenue_estimate": {
+     "ok": 12,
+     "empty": 0,
+     "error": 0
+    },
+    "earnings_history": {
+     "ok": 12,
+     "empty": 0,
+     "error": 0
+    },
+    "eps_trend": {
+     "ok": 12,
+     "empty": 0,
+     "error": 0
+    },
+    "eps_revisions": {
+     "ok": 12,
+     "empty": 0,
+     "error": 0
+    },
+    "growth_estimates": {
+     "ok": 12,
+     "empty": 0,
+     "error": 0
+    },
+    "analyst_price_targets": {
+     "ok": 12,
+     "empty": 0,
+     "error": 0
+    },
+    "recommendations": {
+     "ok": 12,
+     "empty": 0,
+     "error": 0
+    },
+    "recommendations_summary": {
+     "ok": 12,
+     "empty": 0,
+     "error": 0
+    },
+    "upgrades_downgrades": {
+     "ok": 12,
+     "empty": 0,
+     "error": 0
+    },
+    "insider_transactions": {
+     "ok": 11,
+     "empty": 1,
+     "error": 0
+    },
+    "insider_purchases": {
+     "ok": 12,
+     "empty": 0,
+     "error": 0
+    },
+    "major_holders": {
+     "ok": 12,
+     "empty": 0,
+     "error": 0
+    },
+    "institutional_holders": {
+     "ok": 12,
+     "empty": 0,
+     "error": 0
+    },
+    "income_stmt": {
+     "ok": 12,
+     "empty": 0,
+     "error": 0
+    },
+    "quarterly_income_stmt": {
+     "ok": 12,
+     "empty": 0,
+     "error": 0
+    },
+    "ttm_income_stmt": {
+     "ok": 12,
+     "empty": 0,
+     "error": 0
+    },
+    "balance_sheet": {
+     "ok": 12,
+     "empty": 0,
+     "error": 0
+    },
+    "quarterly_balance_sheet": {
+     "ok": 12,
+     "empty": 0,
+     "error": 0
+    },
+    "cashflow": {
+     "ok": 12,
+     "empty": 0,
+     "error": 0
+    },
+    "quarterly_cashflow": {
+     "ok": 12,
+     "empty": 0,
+     "error": 0
+    },
+    "ttm_cashflow": {
+     "ok": 12,
+     "empty": 0,
+     "error": 0
+    },
+    "valuation": {
+     "ok": 12,
+     "empty": 0,
+     "error": 0
+    },
+    "sec_filings": {
+     "ok": 11,
+     "empty": 1,
+     "error": 0
+    },
+    "news": {
+     "ok": 12,
+     "empty": 0,
+     "error": 0
+    }
+   },
+   "seconds": 167.3
+  },
+  "yahoo_rate": {
+   "status": "ok",
+   "tried": 45,
+   "info_ok": 45,
+   "eps_trend_ok": 45,
+   "errors": [],
+   "avg_seconds": 0.15,
+   "seconds": 42.7
+  },
+  "fred": {
+   "status": "ok",
+   "series_ok": 6,
+   "series_tried": 6,
+   "seconds": 3.6
+  },
+  "backups": {
+   "status": "error",
+   "ok": 0,
+   "tried": 12,
+   "by_test": {
+    "nasdaq_quote_info": "error",
+    "nasdaq_historical": "error",
+    "nasdaq_earnings_forecast": "error",
+    "nasdaq_estimate_momentum": "error",
+    "nasdaq_target_price": "error",
+    "nasdaq_ratings": "error",
+    "nasdaq_earnings_surprise": "error",
+    "nasdaq_insider_trades": "error",
+    "nasdaq_earnings_calendar": "error",
+    "nasdaq_quote_info_bank": "error",
+    "stooq_daily": "error",
+    "stooq_quote": "error"
+   },
+   "error": "RuntimeError: no backup endpoint answered",
+   "traceback": "Traceback (most recent call last):\n  File \"/home/runner/work/US-stock-picker-data/US-stock-picker-data/probe.py\", line 418, in run_stage\n    result = fn(info, *args)\n  File \"/home/runner/work/US-stock-picker-data/US-stock-picker-data/probe.py\", line 1141, in stage_backups\n    raise RuntimeError(\"no backup endpoint answered\")\nRuntimeError: no backup endpoint answered\n",
+   "seconds": 295.6
+  }
+ },
+ "elapsed_s": 786.9,
+ "yfinance_messages": [
+  "HTTP Error 404: {\"quoteSummary\":{\"result\":null,\"error\":{\"code\":\"Not Found\",\"description\":\"No fundamentals data found for symbol: BRK-B\"}}}"
+ ],
+ "finished_utc": "2026-12-23 09:21:47"
+}
