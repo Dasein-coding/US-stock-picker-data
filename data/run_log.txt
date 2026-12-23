@@ -1,0 +1,30 @@
+[12:27:16] universe: 518 tickers (sp500 503, ndx 101, dow 30)
+[12:27:17] EDGAR: 515 companies, 0 tickers without a CIK, 2 with an earlier registrant
+[12:27:50] EDGAR progress: 100/515 (failed 0)
+[12:28:23] EDGAR progress: 200/515 (failed 0)
+[12:28:57] EDGAR progress: 300/515 (failed 0)
+[12:29:30] EDGAR progress: 400/515 (failed 0)
+[12:30:04] EDGAR progress: 500/515 (failed 0)
+[12:30:09] EDGAR done: 515/515 companies in 172s, 0 failed
+[12:30:12] prices chunk 0: 50/50 in 2.4s
+[12:30:17] prices chunk 1: 50/50 in 2.4s
+[12:30:22] prices chunk 2: 50/50 in 2.4s
+[12:30:28] prices chunk 3: 50/50 in 2.4s
+[12:30:33] prices chunk 4: 50/50 in 2.4s
+[12:30:39] prices chunk 5: 50/50 in 2.4s
+[12:30:44] prices chunk 6: 50/50 in 2.4s
+[12:30:49] prices chunk 7: 50/50 in 2.3s
+[12:30:55] prices chunk 8: 50/50 in 2.4s
+[12:31:01] prices chunk 9: 50/50 in 2.8s
+[12:31:05] prices chunk 10: 34/34 in 1.7s
+[12:31:08] prices: 534 of 534 symbols in 59s
+[12:31:15] batch quotes: 518 of 518 in 6.6s 
+[12:31:16] frames: 534 (latest session added from the quote for 517)
+[12:31:37] records: 518 | no SEC data 0 | no prices 1 | supplemented 0 | crashed 0
+[12:31:38] pass 1 done: 508 scored, 32 with a newer report than the SEC data
+[12:35:04] estimates: 508 of 508 in 206s
+[12:35:41] events: 90 of 90 in 37s
+[12:36:02] statements: 32 of 32 in 22s
+[12:36:24] records: 518 | no SEC data 0 | no prices 1 | supplemented 31 | crashed 0
+[12:36:24] stages: {'pick': 5, 'candidate': 25, 'wait': 28, 'structural': 13, 'not_cheap': 174, 'gate_fail': 263, 'unsupported': 10} | picks: ['APA', 'ACGL', 'IT', 'TPL', 'INTU']
+[12:36:25] done in 549s: data date 2026-12-22, 5 picks, document 3.16 MB

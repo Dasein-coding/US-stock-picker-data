@@ -1,0 +1,114 @@
+{
+ "started_utc": "2026-12-23 12:27",
+ "today": "2026-12-23",
+ "universe": {
+  "sp500": "Wikipedia，503 只",
+  "ndx": "内置名单（纳斯达克官方权重表 2026-11-02），101 只",
+  "dow": "内置名单，30 只",
+  "total": 518,
+  "ok": true
+ },
+ "edgar": {
+  "ok": true,
+  "companies": 515,
+  "facts": 515,
+  "filing_lists": 515,
+  "failed": [],
+  "unmapped": [],
+  "merged_predecessors": 2,
+  "stopped_early": null,
+  "seconds": 172
+ },
+ "prices": {
+  "ok": true,
+  "asked": 534,
+  "got": 534,
+  "missing": [],
+  "errors": [],
+  "seconds": 59,
+  "last_bar": "2026-12-21",
+  "patched_from_quote": 517
+ },
+ "quotes": {
+  "ok": true,
+  "asked": 518,
+  "got": 518,
+  "errors": [],
+  "seconds": 7
+ },
+ "estimates": {
+  "ok": true,
+  "asked": 508,
+  "got": 508,
+  "failed": [],
+  "stopped_early": null,
+  "seconds": 206
+ },
+ "events": {
+  "ok": true,
+  "asked": 90,
+  "got": 90,
+  "failed": [],
+  "stopped_early": null,
+  "seconds": 37
+ },
+ "statements": {
+  "ok": true,
+  "asked": 32,
+  "got": 32,
+  "failed": [],
+  "stopped_early": null,
+  "seconds": 22
+ },
+ "build": {
+  "no_facts": [],
+  "no_prices": [
+   "VYLR"
+  ],
+  "supplemented": [
+   "AEE",
+   "AEP",
+   "BXP",
+   "C",
+   "CEG",
+   "CMS",
+   "CNP",
+   "D",
+   "DLR",
+   "DTE",
+   "DUK",
+   "ES",
+   "ESS",
+   "ETR",
+   "EVRG",
+   "EXC",
+   "FE",
+   "FRT",
+   "KIM",
+   "LNT",
+   "MAA",
+   "NEE",
+   "PCG",
+   "PEG",
+   "PLD",
+   "PPL",
+   "ROST",
+   "SO",
+   "SRE",
+   "VMRK"
+  ],
+  "crashed": []
+ },
+ "coverage": {
+  "quotes": 518,
+  "estimates_today": 508,
+  "estimates_used": 508,
+  "with_deep_data": 90,
+  "stale_filers": 32,
+  "supplemented": 31
+ },
+ "finished_utc": "2026-12-23 12:36",
+ "seconds": 548,
+ "as_of": "2026-12-22",
+ "document_mb": 3.16
+}
