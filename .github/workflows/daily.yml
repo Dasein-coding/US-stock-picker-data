@@ -7,6 +7,8 @@ on:
 permissions:
   contents: write
   issues: write
+  pages: write
+  id-token: write
 concurrency:
   group: daily
   cancel-in-progress: false
@@ -47,3 +49,20 @@ jobs:
           title="$(head -n 1 data/notify.md)"
           { tail -n +3 data/notify.md; echo; echo "@${OWNER}"; } > /tmp/body.md
           gh issue create --title "$title" --body-file /tmp/body.md
+      - name: Package the web page
+        if: hashFiles('docs/data.json') != ''
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: docs
+  page:
+    # publishes the docs folder as the web page; needs Settings > Pages > Source = GitHub Actions
+    needs: run
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Publish the web page
+        id: deployment
+        uses: actions/deploy-pages@v5
