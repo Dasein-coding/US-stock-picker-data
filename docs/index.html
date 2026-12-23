@@ -1,0 +1,510 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>美股选股器</title>
+<meta name="claude:search" content="每日美股选股结果页：从标普500、纳指100和道指成分股中，按质量门槛、估值、下跌是否暂时、技术择时逐层筛选，给出最多五只推荐及分批建仓计划。可查看候选与观察名单、历史推荐跟踪、全部股票的评分表和个股详情。浅色研究报告风格的数据工具，也叫 stock screener、选股池、买入提醒。">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* Layout idea: a research blotter. Quiet grey-blue paper, condensed tickers, mono prices; the one loud element is the price ladder of each plan. */
+:root{--paper:#eef1f5;--card:#fbfcfd;--ink:#0f1b2d;--mute:#5a6779;--line:#d3dae3;--accent:#1d4ed8;--tint:#dfe8fb;
+  --good:#0b7a4b;--warn:#a86400;--bad:#b3261e;--up:#0b7a4b;--down:#b3261e;
+  --display:"IBM Plex Sans Condensed","PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif;
+  --body:"IBM Plex Sans","PingFang SC","Microsoft YaHei","Noto Sans SC",system-ui,sans-serif;--mono:"IBM Plex Mono",ui-monospace,Menlo,Consolas,monospace}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){color-scheme:dark;--paper:#0b111b;--card:#121a27;--ink:#e6ebf3;--mute:#93a0b4;--line:#27344a;--accent:#7ea6ff;--tint:#1a2a4a;--good:#4cc38a;--warn:#e0a64a;--bad:#f0766d;--up:#4cc38a;--down:#f0766d}}
+:root[data-theme="dark"]{color-scheme:dark;--paper:#0b111b;--card:#121a27;--ink:#e6ebf3;--mute:#93a0b4;--line:#27344a;--accent:#7ea6ff;--tint:#1a2a4a;--good:#4cc38a;--warn:#e0a64a;--bad:#f0766d;--up:#4cc38a;--down:#f0766d}
+:root.cn-colors{--up:var(--bad);--down:var(--good)}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--paper);color:var(--ink);font:15px/1.6 var(--body);-webkit-text-size-adjust:100%}
+h1,h2,h3{font-family:var(--display);text-wrap:balance;margin:0;line-height:1.2}
+a{color:var(--accent)}
+button,select,input{font:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.num,td.n,th.n{font-family:var(--mono);font-variant-numeric:tabular-nums}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<style>
+.top{position:sticky;top:0;z-index:5;background:var(--paper);border-bottom:1px solid var(--line)}
+.top-in{max-width:1180px;margin:0 auto;padding:10px 16px 0;display:flex;flex-wrap:wrap;gap:6px 18px;align-items:baseline}
+.brand{font-family:var(--display);font-weight:700;font-size:22px;letter-spacing:.02em}
+.asof{color:var(--mute);font-size:13px}
+.regime{display:flex;flex-wrap:wrap;gap:6px;margin-left:auto;font-size:12.5px;color:var(--mute)}
+.regime span{border:1px solid var(--line);border-radius:3px;padding:1px 7px;background:var(--card)}
+nav{max-width:1180px;margin:0 auto;padding:6px 16px 0;display:flex;gap:2px;overflow-x:auto}
+nav a{padding:7px 12px;text-decoration:none;color:var(--mute);border-bottom:3px solid transparent;white-space:nowrap;font-weight:500}
+nav a[aria-current="page"]{color:var(--ink);border-bottom-color:var(--accent)}
+nav a b{font-family:var(--mono);font-weight:500;font-size:12px;margin-left:4px;color:var(--mute)}
+main{max-width:1180px;margin:0 auto;padding:18px 16px 60px}
+.note{color:var(--mute);font-size:13px}
+.empty{background:var(--card);border:1px dashed var(--line);border-radius:6px;padding:22px;color:var(--mute)}
+</style>
+<header class="top">
+  <div class="top-in">
+    <span class="brand">美股选股器</span>
+    <span class="asof" id="asof">正在读取数据…</span>
+    <div class="regime" id="regime"></div>
+  </div>
+  <nav id="nav" aria-label="页面">
+    <a href="#today">今日推荐<b id="n-today"></b></a>
+    <a href="#watch">候选与观察<b id="n-watch"></b></a>
+    <a href="#tracking">推荐跟踪<b id="n-track"></b></a>
+    <a href="#pool">选股池<b id="n-pool"></b></a>
+    <a href="#status">数据与设置</a>
+  </nav>
+</header>
+
+<style>
+.funnel{display:flex;flex-wrap:wrap;gap:0;margin:4px 0 18px;border:1px solid var(--line);border-radius:6px;background:var(--card);overflow:hidden}
+.funnel div{flex:1 1 120px;padding:9px 12px;border-right:1px solid var(--line);min-width:0}
+.funnel div:last-child{border-right:0;background:var(--tint)}
+.funnel b{display:block;font-family:var(--display);font-size:24px;line-height:1.1}
+.funnel span{font-size:12.5px;color:var(--mute)}
+.pick{background:var(--card);border:1px solid var(--line);border-radius:6px;margin:0 0 18px;overflow:hidden}
+.pick-head{display:flex;flex-wrap:wrap;gap:8px 18px;align-items:center;padding:14px 16px;border-bottom:1px solid var(--line)}
+.rank{font-family:var(--display);font-weight:700;font-size:15px;color:var(--card);background:var(--accent);border-radius:3px;padding:1px 8px}
+.tk{font-family:var(--display);font-weight:700;font-size:30px;letter-spacing:.01em;cursor:pointer;background:none;border:0;padding:0;color:var(--ink)}
+.tk:hover{color:var(--accent)}
+.nm{color:var(--mute);font-size:13.5px}
+.px{margin-left:auto;text-align:right;font-family:var(--mono)}
+.px b{font-size:20px;font-weight:600}
+.up{color:var(--up)}.down{color:var(--down)}
+.scores{display:grid;grid-template-columns:repeat(7,minmax(74px,1fr));gap:10px;padding:12px 16px;border-bottom:1px solid var(--line)}
+.sc label{display:block;font-size:12px;color:var(--mute)}
+.sc b{font-family:var(--mono);font-weight:600;font-size:15px}
+.bar{height:4px;background:var(--line);border-radius:2px;margin-top:3px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--accent)}
+.sc.total b{font-size:20px}
+.pick-body{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);gap:0}
+.pick-body>section{padding:14px 16px;min-width:0}
+.pick-body>section+section{border-left:1px solid var(--line)}
+@media (max-width:860px){.pick-body{grid-template-columns:1fr}.pick-body>section+section{border-left:0;border-top:1px solid var(--line)}.scores{grid-template-columns:repeat(4,1fr)}}
+h3.sub{font-size:14px;font-weight:600;color:var(--mute);margin:12px 0 4px;letter-spacing:.04em}
+h3.sub:first-child{margin-top:0}
+ul.pts{margin:0;padding-left:18px}
+ul.pts li{margin:2px 0}
+.ladder{width:100%;height:auto;display:block;margin:2px 0 8px}
+.tbl-wrap{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:13.5px}
+th,td{padding:5px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+th{font-weight:600;color:var(--mute);font-size:12.5px;white-space:nowrap}
+td.n,th.n{text-align:right;white-space:nowrap}
+td.nw{white-space:nowrap}
+.risk{margin-top:10px;display:grid;gap:6px}
+.risk p{margin:0;padding:7px 10px;border-left:3px solid var(--warn);background:var(--paper);font-size:13.5px}
+.risk p.stop{border-left-color:var(--bad)}
+.risk p.trim{border-left-color:var(--good)}
+details{margin-top:8px}
+summary{cursor:pointer;color:var(--accent);font-size:13.5px}
+.pill{display:inline-block;font-size:12px;border-radius:3px;padding:0 7px;border:1px solid var(--line);white-space:nowrap;background:var(--card)}
+.pill.pick{background:var(--accent);border-color:var(--accent);color:var(--card)}
+.pill.candidate,.pill.tracked{border-color:var(--accent);color:var(--accent)}
+.pill.wait{border-color:var(--warn);color:var(--warn)}
+.pill.structural,.pill.gate_fail{border-color:var(--bad);color:var(--bad)}
+.pill.not_cheap,.pill.unsupported{color:var(--mute)}
+</style>
+<main id="view"><p class="note">正在读取数据…</p></main>
+
+<style>
+.rowlink{cursor:pointer}
+.rowlink:hover td{background:var(--tint)}
+.sym{font-family:var(--display);font-weight:700;font-size:15px}
+.filters{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 12px}
+.filters input,.filters select{background:var(--card);border:1px solid var(--line);border-radius:4px;padding:6px 9px;min-width:0}
+.filters input{flex:1 1 180px}
+th.sort{cursor:pointer}
+th.sort[aria-sort]::after{content:" ↓";color:var(--accent)}
+th.sort[aria-sort="ascending"]::after{content:" ↑"}
+.chips{display:flex;gap:4px}
+.chip{font-family:var(--mono);font-size:12px;border:1px solid var(--line);border-radius:3px;padding:0 6px;color:var(--mute)}
+.chip.on{background:var(--accent);border-color:var(--accent);color:var(--card)}
+.kv{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px 14px;margin:6px 0}
+.kv div{min-width:0}
+.kv label{display:block;font-size:12px;color:var(--mute)}
+.kv b{font-family:var(--mono);font-weight:500}
+.gate li{list-style:none;padding:4px 0 4px 26px;position:relative;border-bottom:1px solid var(--line)}
+.gate{margin:0;padding:0}
+.gate li::before{position:absolute;left:2px;top:4px;font-family:var(--mono);font-weight:600}
+.gate li.ok::before{content:"✓";color:var(--good)}
+.gate li.no::before{content:"✗";color:var(--bad)}
+.gate li.na::before{content:"—";color:var(--mute)}
+.gate small{display:block;color:var(--mute)}
+.range{position:relative;height:16px;margin:2px 0 10px;background:var(--line);border-radius:2px}
+.range i{position:absolute;top:0;bottom:0;background:var(--tint);border-left:1px solid var(--accent);border-right:1px solid var(--accent)}
+.range u{position:absolute;top:-3px;bottom:-3px;width:3px;background:var(--ink);border-radius:1px}
+.range em{position:absolute;top:0;bottom:0;width:1px;background:var(--accent)}
+#drawer{position:fixed;inset:0;z-index:20;display:none}
+#drawer.open{display:block}
+#drawer .shade{position:absolute;inset:0;background:rgba(10,16,28,.45)}
+#drawer .panel{position:absolute;top:0;right:0;bottom:0;width:min(760px,100%);background:var(--paper);border-left:1px solid var(--line);overflow-y:auto;padding:16px 18px 50px}
+#drawer .close{position:sticky;top:0;float:right;background:var(--card);border:1px solid var(--line);border-radius:4px;padding:4px 12px;cursor:pointer;z-index:2}
+.box{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:12px 14px;margin:12px 0}
+.box h2{font-size:17px;margin-bottom:6px}
+.toggle{display:inline-flex;border:1px solid var(--line);border-radius:4px;overflow:hidden}
+.toggle button{background:var(--card);border:0;padding:5px 12px;cursor:pointer}
+.toggle button[aria-pressed="true"]{background:var(--accent);color:var(--card)}
+.follow{cursor:pointer}
+</style>
+<div id="drawer" role="dialog" aria-modal="true" aria-label="个股详情">
+  <div class="shade" data-close="1"></div>
+  <div class="panel" id="panel" tabindex="-1"></div>
+</div>
+
+<script>
+"use strict";
+// ---------- formatting ----------
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const isN = v => typeof v === "number" && isFinite(v);
+const pct = (v, d = 1) => isN(v) ? (v * 100).toFixed(d) + "%" : "—";
+const spct = (v, d = 1) => isN(v) ? (v >= 0 ? "+" : "") + (v * 100).toFixed(d) + "%" : "—";
+const num = (v, d = 2) => isN(v) ? v.toFixed(d) : "—";
+const mult = (v, d = 1) => isN(v) ? v.toFixed(d) + "倍" : "—";
+const sc = v => isN(v) ? v.toFixed(0) : "—";
+// money is stored in millions of dollars; show it in 亿 (100 million) or 万亿
+const yi = v => !isN(v) ? "—" : Math.abs(v) >= 1e6 ? (v / 1e6).toFixed(2) + "万亿" : Math.abs(v) >= 1e4 ? (v / 100).toFixed(0) + "亿" : (v / 100).toFixed(1) + "亿";
+const cls = v => !isN(v) || v === 0 ? "" : v > 0 ? "up" : "down";
+
+// ---------- state ----------
+let D = null, BY = {};
+const state = {pool: {q: "", stage: "", sector: "", pass: false, sort: "composite", dir: -1}};
+const store = {
+  get(k, d) { try { const v = localStorage.getItem("picker." + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem("picker." + k, JSON.stringify(v)); } catch (e) {} }
+};
+const SCORE_LABELS = [["composite", "综合"], ["quality", "质量"], ["valuation", "估值"], ["temporary", "暂时性"], ["timing", "择时"], ["quant", "量化"], ["events", "事件"]];
+const stageName = k => (D.labels.stage[k] || k);
+const setupName = k => (D.labels.setup[k] || k || "—");
+
+function pill(s) { return `<span class="pill ${esc(s.stage)}">${esc(stageName(s.stage))}</span>`; }
+function scoreCells(s) {
+  return SCORE_LABELS.map(([k, label]) => {
+    const v = s.scores[k];
+    return `<div class="sc${k === "composite" ? " total" : ""}"><label>${label}</label><b>${sc(v)}</b><div class="bar"><i style="width:${isN(v) ? Math.max(0, Math.min(100, v)) : 0}%"></i></div></div>`;
+  }).join("");
+}
+function list(items) { return items && items.length ? `<ul class="pts">${items.map(x => `<li>${esc(x)}</li>`).join("")}</ul>` : `<p class="note">—</p>`; }
+
+// ---------- the plan chart: price path with every plan level on one scale ----------
+function ladder(s) {
+  const p = s.plan, price = s.price;
+  if (!p || p.status !== "ok" || !isN(price)) return "";
+  const r = p.risk, lv = [price, r.hard_stop, r.review_line];
+  p.entries.forEach(e => lv.push(e.zone[0], e.zone[1]));
+  const fair = (s.val.fair || {});
+  const marks = [];
+  for (const t of (r.trim || [])) if (isN(t.level) && t.level <= price * 1.6) { lv.push(t.level); marks.push(t.level); }
+  const closes = (s.spark && s.spark.close) || [];
+  const lo = Math.min(...lv, ...(closes.length ? [Math.min(...closes)] : [])) * 0.985;
+  const hi = Math.max(...lv, ...(closes.length ? [Math.max(...closes)] : [])) * 1.015;
+  const W = 640, H = 310, L = 8, R = 392, T = 10, B = 300;
+  const y = v => T + (hi - v) / (hi - lo) * (B - T);
+  let g = "";
+  const labels = [];                                   // {y, html, color}: placed after de-overlapping
+  p.entries.forEach((e, i) => {
+    const y1 = y(e.zone[1]), y0 = y(e.zone[0]);
+    g += `<rect x="${L}" y="${y1.toFixed(1)}" width="${R - L}" height="${Math.max(3, y0 - y1).toFixed(1)}" fill="var(--accent)" opacity="${i === 0 ? .28 : .16}"/>`;
+    labels.push({y: (y0 + y1) / 2, color: "var(--ink)", html: `<tspan font-weight="600">${"①②③"[i]} ${esc(e.action)} ${e.pct}%</tspan><tspan fill="var(--mute)" font-family="var(--mono)" dx="6">${num(e.zone[0])}–${num(e.zone[1])}</tspan>`});
+  });
+  const hline = (v, color, text) => {
+    g += `<line x1="${L}" x2="${R}" y1="${y(v).toFixed(1)}" y2="${y(v).toFixed(1)}" stroke="${color}" stroke-width="1.5" stroke-dasharray="5 4"/>`;
+    labels.push({y: y(v), color, html: `${esc(text)}<tspan font-family="var(--mono)" dx="6">${num(v)}</tspan>`});
+  };
+  hline(r.review_line, "var(--warn)", "复核线");
+  hline(r.hard_stop, "var(--bad)", "硬止损");
+  marks.forEach(m => hline(m, "var(--good)", "减仓位"));
+  if (closes.length > 1) {
+    const step = (R - L - 14) / (closes.length - 1);
+    const pts = closes.map((c, i) => `${(L + i * step).toFixed(1)},${y(c).toFixed(1)}`).join(" ");
+    g += `<polyline points="${pts}" fill="none" stroke="var(--ink)" stroke-width="1.4" stroke-linejoin="round"/>`;
+    g += `<circle cx="${(L + (closes.length - 1) * step).toFixed(1)}" cy="${y(closes[closes.length - 1]).toFixed(1)}" r="3.5" fill="var(--ink)"/>`;
+  }
+  labels.push({y: y(price), color: "var(--ink)", html: `<tspan font-weight="600">现价</tspan><tspan font-family="var(--mono)" font-weight="600" dx="6">${num(price)}</tspan>`});
+  labels.sort((a, b) => a.y - b.y);
+  const GAP = 15;
+  labels.forEach((l, i) => { l.at = i ? Math.max(l.y, labels[i - 1].at + GAP) : Math.max(l.y, T + 6); });
+  for (let i = labels.length - 1; i >= 0; i--) {         // if the stack ran off the bottom, push it back up
+    const max = i === labels.length - 1 ? B - 2 : labels[i + 1].at - GAP;
+    if (labels[i].at > max) labels[i].at = max;
+  }
+  labels.forEach(l => {
+    g += `<line x1="${R}" x2="${R + 10}" y1="${l.y.toFixed(1)}" y2="${(l.at - 4).toFixed(1)}" stroke="var(--line)"/>`;
+    g += `<text x="${R + 14}" y="${l.at.toFixed(1)}" font-size="12" fill="${l.color}">${l.html}</text>`;
+  });
+  const span = s.spark ? `${s.spark.start} 至 ${s.spark.end} 收盘价` : "";
+  return `<svg class="ladder" viewBox="0 0 ${W} ${H}" role="img" aria-label="价格走势与建仓计划价位：${esc(span)}"><rect x="${L}" y="${T}" width="${R - L}" height="${B - T}" fill="none" stroke="var(--line)"/>${g}</svg>` +
+         (span ? `<p class="note" style="margin:-4px 0 8px">折线为 ${esc(span)}；色带为三档建仓区间。${isN(fair.base) && fair.base > price * 1.6 ? "基准情景估值 " + num(fair.base) + " 超出图示范围。" : ""}</p>` : "");
+}
+function planTable(p) {
+  if (!p) return "";
+  if (p.status !== "ok") return `<div class="risk"><p>${esc(p.reason || "暂无建仓计划")}</p></div>` + (p.watch_for ? `<h3 class="sub">等待这些信号</h3>${list(p.watch_for)}` : "");
+  const rows = p.entries.map(e => `<tr><td class="nw">${"①②③"[e.step - 1]} ${esc(e.action)}</td><td class="n">${e.pct}%</td><td class="n">${e.cum_pct}%</td><td class="n">${num(e.zone[0])}–${num(e.zone[1])}</td><td>${esc(e.trigger)}</td><td class="n">${e.valid_days} 个交易日</td></tr>`).join("");
+  const r = p.risk;
+  return `<div class="tbl-wrap"><table><thead><tr><th>档位</th><th class="n">占目标仓位</th><th class="n">累计</th><th class="n">价格区间</th><th>触发条件</th><th class="n">有效期</th></tr></thead><tbody>${rows}</tbody></table></div>
+  ${p.earnings_rule ? `<p class="note" style="margin:6px 0 0">${esc(p.earnings_rule)}</p>` : ""}
+  <div class="risk"><p>${esc(r.review_rule)}</p><p class="stop">${esc(r.hard_stop_rule)}</p>${(r.trim || []).map(t => `<p class="trim">${esc(t.rule)}</p>`).join("")}<p class="trim">${esc(r.trail_rule)}</p></div>
+  <details><summary>清仓条件与下单注意事项</summary><h3 class="sub">清仓条件</h3>${list(r.exit)}<h3 class="sub">下单注意</h3>${list(p.notes)}
+  <p class="note">前两档按区间中点成交的计划均价 ${num(r.planned_avg_cost_two_tranches)}，三档全部成交 ${num(r.planned_avg_cost_all)}；从前两档均价到硬止损的最大亏损约 ${pct(r.max_loss_from_avg_two, 0)}（按目标仓位计）。</p></details>`;
+}
+
+// ---------- views ----------
+function viewToday() {
+  const c = D.counts, picks = D.picks.map(k => BY[k]).filter(Boolean);
+  const gatePass = D.stocks.filter(s => s.gate_pass).length;
+  const cheap = (c.pick || 0) + (c.candidate || 0) + (c.tracked || 0) + (c.wait || 0) + (c.structural || 0);
+  const temp = cheap - (c.structural || 0);
+  const timed = temp - (c.wait || 0);
+  let h = `<div class="funnel" aria-label="筛选漏斗">
+    <div><b>${D.universe}</b><span>成分股</span></div><div><b>${gatePass}</b><span>通过质量门槛</span></div>
+    <div><b>${cheap}</b><span>估值便宜</span></div><div><b>${temp}</b><span>下跌属暂时</span></div>
+    <div><b>${timed}</b><span>买点已到</span></div><div><b>${picks.length}</b><span>今日推荐（上限 ${D.config.picks.max_per_day}）</span></div></div>`;
+  if (!picks.length) {
+    h += `<div class="empty">今天没有同时通过质量、估值、暂时性和择时四层筛选且综合分达到 ${D.config.picks.min_composite} 的股票。宁可空缺，不凑数。可在“候选与观察”查看离买点最近的股票。</div>`;
+  }
+  picks.forEach((s, i) => {
+    const t = s.thesis || {};
+    h += `<article class="pick" id="pick-${esc(s.symbol)}">
+    <div class="pick-head"><span class="rank">第 ${i + 1} 名</span><button class="tk" data-open="${esc(s.symbol)}" title="查看个股详情">${esc(s.symbol)}</button>
+      <span class="nm">${esc(s.name)}<br>${esc(s.sector_cn)} · ${esc(s.sub)} · ${esc(setupName(s.setup))}</span>
+      <span class="px"><b>${num(s.price)}</b><br><span class="${cls(s.chg_1d)}">${spct(s.chg_1d, 2)}</span></span></div>
+    <div class="scores">${scoreCells(s)}</div>
+    <div class="pick-body"><section>
+      <h3 class="sub">质量</h3>${list(t.quality)}<h3 class="sub">估值</h3>${list(t.valuation)}
+      <h3 class="sub">下跌是暂时的吗</h3>${list(t.temporary)}<h3 class="sub">择时</h3>${list(t.timing)}
+      <h3 class="sub">风险与待核实</h3>${list(t.risks)}</section>
+    <section><h3 class="sub">建仓计划（占目标仓位的百分比，只做多）</h3>${ladder(s)}${planTable(s.plan)}</section></div></article>`;
+  });
+  h += `<p class="note">推荐由规则模型按公开的财务和行情数据计算得出，只作决策参考，不构成投资建议。模型读不到诉讼、监管、产品周期等定性信息，下单前请自行核实下跌原因，并遵守所在机构的个人交易规定。</p>`;
+  return h;
+}
+
+function rowsTable(items, cols) {
+  if (!items.length) return `<div class="empty">暂无</div>`;
+  return `<div class="tbl-wrap"><table><thead><tr>${cols.map(c => `<th class="${c.n ? "n" : ""}">${c.t}</th>`).join("")}</tr></thead><tbody>` +
+    items.map(s => `<tr class="rowlink" data-open="${esc(s.symbol)}" tabindex="0">${cols.map(c => `<td class="${c.n ? "n" : ""}">${c.f(s)}</td>`).join("")}</tr>`).join("") + `</tbody></table></div>`;
+}
+const COL = {
+  sym: {t: "代码", f: s => `<span class="sym">${esc(s.symbol)}</span>`},
+  name: {t: "名称", f: s => esc(s.name)},
+  sector: {t: "行业", f: s => esc(s.sector_cn || "")},
+  comp: {t: "综合", n: 1, f: s => sc(s.scores.composite)}, q: {t: "质量", n: 1, f: s => sc(s.scores.quality)},
+  v: {t: "估值", n: 1, f: s => sc(s.scores.valuation)}, tmp: {t: "暂时性", n: 1, f: s => sc(s.scores.temporary)},
+  ti: {t: "择时", n: 1, f: s => sc(s.scores.timing)}, setup: {t: "形态", f: s => esc(setupName(s.setup))},
+  why: {t: "说明", f: s => esc(s.stage_text)},
+  hist: {t: "自身历史分位", n: 1, f: s => pct(s.val && s.val.hist_pct, 0)},
+  mos: {t: "情景估值空间", n: 1, f: s => spct(s.val && s.val.fair && s.val.fair.mos, 0)},
+  price: {t: "现价", n: 1, f: s => num(s.price)}
+};
+function viewWatch() {
+  const of = k => D.stocks.filter(s => s.stage === k);
+  const base = [COL.sym, COL.name, COL.sector, COL.price, COL.comp, COL.q, COL.v, COL.tmp, COL.ti, COL.hist, COL.mos, COL.setup];
+  const watchFor = {t: "在等什么", f: s => esc(((s.plan && s.plan.watch_for) || [s.stage_text]).join("；"))};
+  return `<h2>候选</h2><p class="note">通过了全部四层筛选，但没有进入今日推荐（名额、行业上限或综合分）。</p>${rowsTable(of("candidate").concat(of("tracked")), base.concat([COL.why]))}
+  <h2 style="margin-top:22px">观察：等待买点</h2><p class="note">质量、估值、暂时性都通过，价格形态还不适合开始买。</p>${rowsTable(of("wait"), base.concat([watchFor]))}
+  <h2 style="margin-top:22px">便宜，但下跌可能有基本面原因</h2><p class="note">通过质量和估值，没有通过“暂时性”检验。</p>${rowsTable(of("structural"), base.concat([COL.why]))}`;
+}
+
+function viewTracking() {
+  const tr = D.tracking || [];
+  if (!tr.length) return `<div class="empty">还没有历史推荐。每次推荐都会自动记入这里，按建仓计划的价位逐日对照行情，显示哪几档已触发、有没有触及复核线或止损，以及相对标普500ETF的表现。这里不读取任何个人交易记录。</div>`;
+  const followed = store.get("followed", {});
+  const statusName = {open: "进行中", review: "触发复核线", stopped: "已触发硬止损", time_review: "到期复核", no_data: "无行情"};
+  const statusCls = {open: "candidate", review: "wait", stopped: "gate_fail", time_review: "wait", no_data: "unsupported"};
+  const rows = tr.map(t => {
+    const key = t.symbol + "@" + t.date;
+    const chips = (t.tranches || []).map(x => `<span class="chip ${x.filled ? "on" : ""}" title="${esc(x.action)} ${x.pct}%：${x.filled ? x.fill_date + " 约 " + x.fill_price : (x.expired ? "已过有效期" : "未触发")}">${"①②③"[x.step - 1]}</span>`).join("");
+    return `<tr><td><label class="follow"><input type="checkbox" data-follow="${esc(key)}" ${followed[key] ? "checked" : ""} aria-label="标记为已跟进"></label></td>
+      <td class="n">${esc(t.date)}</td><td><button class="tk" style="font-size:16px" data-open="${esc(t.symbol)}">${esc(t.symbol)}</button></td><td>${esc(t.name || "")}</td>
+      <td class="n">${num(t.price_at_pick)}</td><td class="n">${num(t.price_now)}</td><td class="n ${cls(t.return_since_pick)}">${spct(t.return_since_pick)}</td>
+      <td class="n">${spct(t.spy_return)}</td><td class="n ${cls(t.excess_return)}">${spct(t.excess_return)}</td>
+      <td><div class="chips">${chips}</div></td><td class="n">${isN(t.filled_pct) ? t.filled_pct + "%" : "—"}</td><td class="n">${num(t.avg_cost)}</td>
+      <td class="n ${cls(t.return_on_filled)}">${spct(t.return_on_filled)}</td><td class="n">${num(t.review_line)} / ${num(t.hard_stop)}</td>
+      <td><span class="pill ${statusCls[t.status] || ""}">${statusName[t.status] || t.status}</span>${(t.events || []).map(e => `<br><span class="note">${esc(e.date)} ${esc(e.text)}</span>`).join("")}</td></tr>`;
+  }).join("");
+  return `<p class="note">每次推荐自动记入。“已触发档位”按计划价位和之后的行情推算：价格进入某一档区间即视为该档成交，与是否实际下单无关。勾选第一列可标记自己已跟进（只保存在这台设备的浏览器里）。</p>
+  <div class="tbl-wrap"><table><thead><tr><th>跟进</th><th class="n">推荐日</th><th>代码</th><th>名称</th><th class="n">推荐价</th><th class="n">现价</th><th class="n">至今</th><th class="n">同期SPY</th><th class="n">超额</th><th>已触发档位</th><th class="n">计划仓位</th><th class="n">计划均价</th><th class="n">计划盈亏</th><th class="n">复核线 / 止损</th><th>状态</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+
+const POOL_COLS = [["symbol", "代码", 0], ["name", "名称", 0], ["sector_cn", "行业", 0], ["stage", "阶段", 0], ["composite", "综合", 1], ["quality", "质量", 1], ["valuation", "估值", 1], ["temporary", "暂时性", 1], ["timing", "择时", 1], ["quant", "量化", 1], ["pe", "市盈率", 1], ["pef", "预期市盈率", 1], ["hist", "自身分位", 1], ["mos", "情景空间", 1], ["high", "距52周高点", 1], ["mcap", "市值(美元)", 1]];
+function poolVal(s, k) {
+  if (["composite", "quality", "valuation", "temporary", "timing", "quant"].includes(k)) return s.scores[k];
+  const v = s.val || {}, t = s.tech || {};
+  return {symbol: s.symbol, name: s.name, sector_cn: s.sector_cn, stage: s.stage, pe: v.pe_ttm, pef: v.pe_fwd, hist: v.hist_pct, mos: v.fair && v.fair.mos, high: t.from_high_52w, mcap: s.market_cap}[k];
+}
+function viewPool() {
+  const f = state.pool, q = f.q.trim().toUpperCase();
+  const order = ["pick", "candidate", "tracked", "wait", "structural", "not_cheap", "gate_fail", "unsupported"];
+  let items = D.stocks.filter(s => (!q || s.symbol.includes(q) || (s.name || "").toUpperCase().includes(q)) && (!f.stage || s.stage === f.stage) && (!f.sector || s.sector === f.sector) && (!f.pass || s.gate_pass));
+  items.sort((a, b) => {
+    let x = poolVal(a, f.sort), y = poolVal(b, f.sort);
+    if (f.sort === "stage") { x = order.indexOf(a.stage); y = order.indexOf(b.stage); }
+    if (x == null && y == null) return 0; if (x == null) return 1; if (y == null) return -1;
+    return (typeof x === "string" ? x.localeCompare(y) : x - y) * f.dir;
+  });
+  const sectors = [...new Set(D.stocks.map(s => s.sector))].sort();
+  const fmt = {composite: sc, quality: sc, valuation: sc, temporary: sc, timing: sc, quant: sc, pe: v => num(v, 1), pef: v => num(v, 1), hist: v => pct(v, 0), mos: v => spct(v, 0), high: v => pct(v, 0), mcap: yi};
+  const head = POOL_COLS.map(([k, t, n]) => `<th class="sort ${n ? "n" : ""}" data-sort="${k}" tabindex="0" ${f.sort === k ? `aria-sort="${f.dir > 0 ? "ascending" : "descending"}"` : ""}>${t}</th>`).join("");
+  const body = items.map(s => `<tr class="rowlink" data-open="${esc(s.symbol)}" tabindex="0">` + POOL_COLS.map(([k, , n]) => {
+    const v = poolVal(s, k);
+    const text = k === "symbol" ? `<span class="sym">${esc(v)}</span>` : k === "stage" ? pill(s) : fmt[k] ? fmt[k](v) : esc(v ?? "");
+    return `<td class="${n ? "n" : ""}">${text}</td>`;
+  }).join("") + `</tr>`).join("");
+  return `<div class="filters">
+    <input id="f-q" type="search" placeholder="搜索代码或名称" value="${esc(f.q)}" aria-label="搜索代码或名称">
+    <select id="f-stage" aria-label="按阶段筛选"><option value="">全部阶段</option>${order.map(k => `<option value="${k}" ${f.stage === k ? "selected" : ""}>${esc(stageName(k))}（${D.counts[k] || 0}）</option>`).join("")}</select>
+    <select id="f-sector" aria-label="按行业筛选"><option value="">全部行业</option>${sectors.map(k => `<option value="${esc(k)}" ${f.sector === k ? "selected" : ""}>${esc((D.stocks.find(s => s.sector === k) || {}).sector_cn || k)}</option>`).join("")}</select>
+    <label style="align-self:center"><input id="f-pass" type="checkbox" ${f.pass ? "checked" : ""}> 只看通过质量门槛</label></div>
+  <p class="note">${items.length} 只。点表头排序，点任意一行查看个股详情。各项得分为 0–100，越高越好；“自身分位”越低表示相对自己的历史越便宜。</p>
+  <div class="tbl-wrap"><table id="pool-table"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
+}
+
+function viewStatus() {
+  const st = D.data_status || {}, cfg = D.config;
+  const lab = {universe: "成分股名单", edgar: "SEC 财务数据", prices: "日线行情", quotes: "批量报价", estimates: "分析师预期", events: "财报惊喜、评级、内部人交易", statements: "季报补充（SEC 数据滞后的公司）"};
+  const rows = Object.keys(lab).filter(k => st[k]).map(k => {
+    const s = st[k], got = s.got ?? s.facts ?? s.total, asked = s.asked ?? s.companies;
+    const extra = [s.sp500, s.ndx, s.dow, s.stopped_early && ("提前停止：" + s.stopped_early), s.error, s.last_bar && ("最新日线 " + s.last_bar), isN(s.patched_from_quote) && s.patched_from_quote ? ("用报价补上最新一日 " + s.patched_from_quote + " 只") : "", (s.failed && s.failed.length) ? ("失败 " + s.failed.length + " 项，例如 " + s.failed.slice(0, 3).join("、")) : ""].filter(Boolean).join("；");
+    return `<tr><td>${lab[k]}</td><td>${s.ok ? `<span style="color:var(--good)">正常</span>` : `<span style="color:var(--warn)">不完整</span>`}</td><td class="n">${got ?? "—"}${asked != null ? " / " + asked : ""}</td><td>${esc(extra)}</td></tr>`;
+  }).join("");
+  const w = cfg.weights, g = cfg.gate, cn = document.documentElement.classList.contains("cn-colors");
+  return `<div class="box"><h2>数据状态</h2><p class="note">数据日期 ${esc(D.as_of)}，生成于 ${esc(D.generated_utc)} UTC，引擎版本 ${esc(D.engine)}${st.seconds ? "，运行 " + st.seconds + " 秒" : ""}。</p>
+    <div class="tbl-wrap"><table><thead><tr><th>数据</th><th>状态</th><th class="n">取得 / 应取</th><th>说明</th></tr></thead><tbody>${rows || `<tr><td colspan="4">没有状态记录</td></tr>`}</tbody></table></div></div>
+  <div class="box"><h2>筛选方法</h2>
+    <ul class="pts"><li>质量门槛（硬性）：一般企业看 ROIC（5年中位数不低于 ${pct(g.roic_5y_min, 0)} 或不低于行业中位数）、净负债/EBITDA 不高于 ${g.net_debt_to_ebitda_max} 倍、利息覆盖不低于 ${g.interest_coverage_min} 倍、近5年至少 ${g.fcf_positive_years_min} 年自由现金流为正、F-score 不低于 ${g.piotroski_min}、M-score 低于 ${g.beneish_max}；银行、保险、房地产信托、公用事业各用自己的指标。</li>
+    <li>估值：与自身十年历史比（分位不高于 ${pct(cfg.valuation.hist_cheap_pct, 0)}）或情景估值空间不低于 ${pct(cfg.valuation.min_margin_of_safety, 0)}，并与同行业比较；盈利随周期大幅波动的公司改用收入和净资产口径。</li>
+    <li>暂时性：把近3个月的股价变动拆成“盈利预期变动”和“估值倍数变动”，再看预期修正方向、最新季度经营数据、是个股下跌还是行业一起跌。未来12个月 EPS 预期90天内下调超过 ${pct(-cfg.temporary.max_eps_cut_90d, 0)} 直接否决。</li>
+    <li>择时：只在“上升趋势中的回调”“深跌后筑底”“财报大跌后企稳”这类形态给出建仓计划；仍在下跌或短期涨幅过大的进入观察名单。</li>
+    <li>综合分权重：质量 ${w.quality}、估值 ${w.valuation}、暂时性 ${w.temporary}、择时 ${w.timing}、量化 ${w.quant}、事件 ${w.events}。每天最多推荐 ${cfg.picks.max_per_day} 只，同一行业最多 ${cfg.picks.max_per_sector} 只，${cfg.picks.repeat_block_days} 天内不重复推荐同一只。</li>
+    <li>所有数字由程序按公开数据计算：财务数据来自 SEC EDGAR，行情与分析师预期来自 Yahoo Finance。门槛和权重可在仓库的 config.json 里修改。</li></ul></div>
+  <div class="box"><h2>显示设置</h2><p>涨跌颜色　<span class="toggle"><button data-colors="us" aria-pressed="${!cn}">绿涨红跌</button><button data-colors="cn" aria-pressed="${cn}">红涨绿跌</button></span></p>
+    <p class="note">持仓管理、交易明细和实时图表暂未开发；建仓和持仓目前在券商端完成。</p></div>
+  <div class="box"><h2>说明</h2><p class="note">本页内容是规则模型的计算结果，可能有错误或遗漏，仅作决策参考，不构成投资建议。财务标签口径、数据延迟和估值假设都会影响结果，重要数字请对照公司财报核实。</p></div>`;
+}
+
+// ---------- stock detail ----------
+function rangeBar(d) {
+  const all = [d.p25, d.median, d.p75, d.now].filter(isN);
+  if (all.length < 4) return "";
+  const lo = Math.min(...all) * 0.9, hi = Math.max(...all) * 1.1, x = v => ((v - lo) / (hi - lo) * 100).toFixed(1);
+  return `<div class="range" title="色块为历史 25%–75% 区间，细线为中位数，粗线为当前"><i style="left:${x(d.p25)}%;width:${(x(d.p75) - x(d.p25)).toFixed(1)}%"></i><em style="left:${x(d.median)}%"></em><u style="left:${x(d.now)}%"></u></div>`;
+}
+function kv(pairs) { return `<div class="kv">${pairs.filter(p => p).map(([l, v]) => `<div><label>${l}</label><b>${v}</b></div>`).join("")}</div>`; }
+function detail(s) {
+  let h = `<button class="close" data-close="1">关闭</button><h1 style="font-size:34px">${esc(s.symbol)} <span class="nm" style="font-family:var(--body);font-weight:400">${esc(s.name)}</span></h1>
+  <p style="margin:4px 0 8px">${pill(s)} <span class="num" style="font-size:18px;font-weight:600;margin-left:8px">${num(s.price)}</span> <span class="num ${cls(s.chg_1d)}">${spct(s.chg_1d, 2)}</span> <span class="note">${esc(s.price_date || "")} 收盘 · ${esc(s.sector_cn || "")} · ${esc(s.sub || "")}</span></p>
+  <p>${esc(s.stage_text)}</p>`;
+  if (s.stage === "unsupported") return h;
+  const v = s.val || {}, f = s.fund || {}, t = s.tech || {}, e = s.est || {}, tp = s.temp || {}, th = s.thesis || {};
+  const m = f.profitability || {}, hl = f.health || {}, g = f.growth || {}, ttm = f.ttm || {}, q = f.quality || {};
+  h += `<div class="box"><div class="scores" style="padding:0;border:0">${scoreCells(s)}</div></div>`;
+  const rules = (D.gate_rules || {})[s.template] || {};
+  h += `<div class="box"><h2>质量门槛（${esc(D.labels.template[s.template] || s.template)}）</h2><ul class="gate">${(s.gate || []).map(c => `<li class="${c.ok === true ? "ok" : c.ok === false ? "no" : "na"}">${esc(c.name)}${c.value ? "：" + esc(c.value) : ""}<small>标准：${esc(rules[c.name] || "")}</small></li>`).join("")}</ul>${list(th.quality)}</div>`;
+  h += `<div class="box"><h2>估值</h2>${kv([["市盈率（近12个月）", mult(v.pe_ttm)], ["预期市盈率", mult(v.pe_fwd)], ["EV/EBIT", mult(v.ev_ebit)], ["EV/EBITDA", mult(v.ev_ebitda)], ["自由现金流收益率", pct(v.fcf_yield)], ["市净率", mult(v.p_book)], ["EV/收入", mult(v.ev_sales)], ["股息率", pct(v.dividend_yield)], ["回购收益率", pct(v.buyback_yield)], ["市值（美元）", yi(v.market_cap)], ["企业价值（美元）", yi(v.enterprise_value)], ["行业内便宜程度", pct(v.sector_cheap_pct, 0)]])}`;
+  (v.hist || []).forEach(d => { h += `<p style="margin:8px 0 0">${esc(d.name)}：现在 <span class="num">${num(d.now, 1)}</span>，自身近 ${d.n} 个月的 ${pct(d.pct, 0)} 分位（25% ${num(d.p25, 1)} / 中位数 ${num(d.median, 1)} / 75% ${num(d.p75, 1)}）</p>${rangeBar(d)}`; });
+  const fr = v.fair || {};
+  if (isN(fr.base)) {
+    const a = fr.assumptions || {}, how = {dcf: "所有者盈余折现", roe: "ROE-净资产模型", own_range: "自身历史估值区间"}[fr.method] || "";
+    const ass = fr.method === "dcf" ? `所有者盈余 ${yi(a.owner_earnings)} 美元（${a.years_averaged} 年平均），前5年增长 ${pct(a.growth_5y)}，折现率 ${pct(a.discount_rate)}，永续增长 ${pct(a.terminal_growth)}，对应约 ${num(a.implied_multiple, 1)} 倍盈余` : fr.method === "roe" ? `每股净资产 ${num(a.book_value_per_share)}，常态 ROE ${pct(a.roe_normal)}，折现率 ${pct(a.discount_rate)}，增长 ${pct(a.growth)}` : `按自身历史 ${esc(a.multiple || "")} 的 25% / 中位数 / 75% 分位（${a.months} 个月）`;
+    h += `<p style="margin:10px 0 0">情景估值（${how}）：悲观 <span class="num">${num(fr.bear)}</span>　基准 <span class="num">${num(fr.base)}</span>　乐观 <span class="num">${num(fr.bull)}</span>，基准较现价 <b class="num">${spct(fr.mos, 0)}</b></p><p class="note">假设：${ass}。这是粗略的锚，不是目标价。</p>`;
+  }
+  h += `</div>`;
+  if (tp.parts) h += `<div class="box"><h2>下跌是暂时的吗（${sc(tp.score)} 分）</h2>${kv([["近3个月股价", spct(tp.price_chg_3m)], ["未来12个月EPS预期（90天）", spct(tp.eps_chg_90d)], ["估值倍数变动", spct(tp.multiple_chg_3m)], ["分析师预期数据", tp.estimates ? "有" : "无"]])}${list(th.temporary)}${(tp.red_flags || []).length ? `<div class="risk">${tp.red_flags.map(x => `<p class="stop">${esc(x)}</p>`).join("")}</div>` : ""}</div>`;
+  if (e.available || isN(e.pe_fwd)) h += `<div class="box"><h2>分析师预期</h2>${kv([["未来12个月 EPS", num(e.eps_ntm)], ["30天变动", spct(e.eps_chg_30d)], ["90天变动", spct(e.eps_chg_90d)], ["近30天上调 / 下调", (e.rev_up_30d ?? "—") + " / " + (e.rev_down_30d ?? "—")], ["本财年 EPS 增速", pct(e.eps_growth_fy1)], ["下财年 EPS 增速", pct(e.eps_growth_fy2)], ["下财年收入增速", pct(e.rev_growth_fy2)], ["分析师人数", isN(e.analysts) ? e.analysts.toFixed(0) : "—"], ["目标价均值", num(e.target_mean)], ["下次财报", esc(e.next_earnings || "—") + (e.next_earnings_estimated ? "（预估）" : "")]])}
+    ${(e.surprises || []).length ? `<p class="note">近几个季度 EPS 相对预期：${e.surprises.map(x => `${esc(x.quarter)} ${spct(x.surprise)}`).join("，")}</p>` : ""}</div>`;
+  h += `<div class="box"><h2>财务（最新财报期 ${esc(f.period || "—")}${f.source === "quote" ? "，最新一季来自行情源" : ""}）</h2>
+    ${kv([["收入（近12个月，美元）", yi(ttm.revenue)], ["营业利润", yi(ttm.ebit)], ["净利润", yi(ttm.net_income)], ["自由现金流", yi(ttm.fcf)], ["稀释 EPS", num(ttm.eps)], ["营业利润率", pct(m.operating_margin)], ["自由现金流率", pct(m.fcf_margin)], ["ROIC", pct(m.roic)], ["ROIC 5年中位数", pct(m.roic_5y_median)], ["ROE", pct(m.roe)], ["净负债/EBITDA", hl.net_cash ? "净现金" : mult(hl.net_debt_to_ebitda)], ["利息覆盖", mult(hl.interest_coverage)], ["有息负债", yi(hl.debt)], ["现金", yi(hl.cash)], ["收入5年复合增速", pct(g.revenue_cagr_5y)], ["EPS 5年复合增速", pct(g.eps_cagr_5y)], ["最新季度收入同比", spct(g.revenue_yoy_latest_q)], ["最新季度EPS同比", spct(g.eps_yoy_latest_q)], ["F-score", num(q.piotroski_f, 1)], ["M-score", num(q.beneish_m)], ["Z-score", num(q.altman_z)]])}`;
+  if ((s.annual || []).length) h += `<div class="tbl-wrap"><table><thead><tr><th>财年截止</th><th class="n">收入</th><th class="n">营业利润</th><th class="n">净利润</th><th class="n">EPS</th><th class="n">自由现金流</th><th class="n">稀释股本(百万)</th></tr></thead><tbody>${s.annual.map(y => `<tr><td class="n" style="text-align:left">${esc(y.fy)}</td><td class="n">${yi(y.rev)}</td><td class="n">${yi(y.op)}</td><td class="n">${yi(y.ni)}</td><td class="n">${num(y.eps)}</td><td class="n">${yi(y.fcf)}</td><td class="n">${isN(y.sh) ? y.sh.toFixed(0) : "—"}</td></tr>`).join("")}</tbody></table></div><p class="note">金额单位：美元。</p>`;
+  h += `</div>`;
+  h += `<div class="box"><h2>技术面（${esc(setupName(t.setup))}，择时 ${sc(t.timing_score)} 分）</h2>${list((t.setup_notes || []))}
+    ${kv([["RSI(14)", num(t.rsi14, 0)], ["较50日均线", spct(t.vs_sma50)], ["较200日均线", spct(t.vs_sma200)], ["距52周高点", pct(t.from_high_52w)], ["52周区间", num(t.low_52w) + "–" + num(t.high_52w)], ["周ATR/股价", pct(t.atr14_week_pct)], ["近1月", spct(t.ret_1m)], ["近3月", spct(t.ret_3m)], ["近12月", spct(t.ret_12m)], ["相对行业3月", spct(t.rel_sector_3m)], ["一年贝塔", num(t.beta_1y)]])}
+    ${(t.supports || []).length ? `<p style="margin:8px 0 0">下方支撑：${t.supports.slice(0, 5).map(x => `<span class="num">${num(x.price)}</span>（${esc(x.kind)}）`).join("　")}</p>` : ""}
+    ${(t.resistances || []).length ? `<p style="margin:4px 0 0">上方阻力：${t.resistances.slice(0, 4).map(x => `<span class="num">${num(x.price)}</span>（${esc(x.kind)}）`).join("　")}</p>` : ""}</div>`;
+  if (s.events && (s.events.items || []).length) h += `<div class="box"><h2>事件</h2>${list(s.events.items.map(x => x.text))}</div>`;
+  if (s.plan) h += `<div class="box"><h2>建仓计划（占目标仓位的百分比）</h2>${ladder(s)}${planTable(s.plan)}</div>`;
+  if ((th.risks || []).length) h += `<div class="box"><h2>风险与待核实</h2>${list(th.risks)}</div>`;
+  return h;
+}
+
+// ---------- routing ----------
+const VIEWS = {today: viewToday, watch: viewWatch, tracking: viewTracking, pool: viewPool, status: viewStatus};
+let lastView = "today", shown = null;
+function route() {
+  const hash = (location.hash || "#today").slice(1);
+  const drawer = document.getElementById("drawer");
+  const show = name => {
+    document.querySelectorAll("#nav a").forEach(a => a.getAttribute("href") === "#" + name ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"));
+    document.getElementById("view").innerHTML = VIEWS[name]();
+    shown = name;
+  };
+  if (hash.startsWith("stock-")) {
+    const s = BY[hash.slice(6)];
+    if (s) {
+      if (shown !== lastView) show(lastView);
+      document.getElementById("panel").innerHTML = detail(s); drawer.classList.add("open");
+      document.getElementById("panel").scrollTop = 0; document.getElementById("panel").focus();
+      return;
+    }
+  }
+  drawer.classList.remove("open");
+  lastView = VIEWS[hash] ? hash : "today";
+  show(lastView);
+}
+function openStock(sym) { location.hash = "stock-" + sym.replace(".", "-"); }
+function closeStock() { location.hash = lastView; }
+
+document.addEventListener("click", e => {
+  const o = e.target.closest("[data-open]"), c = e.target.closest("[data-close]"), so = e.target.closest("[data-sort]"), col = e.target.closest("[data-colors]");
+  if (c) return closeStock();
+  if (e.target.closest("[data-follow]")) return;
+  if (so) { const f = state.pool, k = so.dataset.sort; f.dir = f.sort === k ? -f.dir : (["symbol", "name", "sector_cn", "stage", "pe", "pef", "hist"].includes(k) ? 1 : -1); f.sort = k; return route(); }
+  if (col) { const cn = col.dataset.colors === "cn"; document.documentElement.classList.toggle("cn-colors", cn); store.set("cn", cn); return route(); }
+  if (o) openStock(o.dataset.open);
+});
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape" && document.getElementById("drawer").classList.contains("open")) closeStock();
+  if (e.key === "Enter" && e.target.matches("[data-open],[data-sort]")) e.target.click();
+});
+document.addEventListener("change", e => {
+  const t = e.target;
+  if (t.dataset.follow) { const m = store.get("followed", {}); if (t.checked) m[t.dataset.follow] = 1; else delete m[t.dataset.follow]; store.set("followed", m); return; }
+  if (t.id === "f-stage") state.pool.stage = t.value; else if (t.id === "f-sector") state.pool.sector = t.value; else if (t.id === "f-pass") state.pool.pass = t.checked; else return;
+  route();
+});
+document.addEventListener("input", e => {
+  if (e.target.id !== "f-q") return;
+  state.pool.q = e.target.value;
+  const pos = e.target.selectionStart;
+  route();
+  const box = document.getElementById("f-q"); box.focus(); box.setSelectionRange(pos, pos);
+});
+window.addEventListener("hashchange", () => D && route());
+
+// ---------- start ----------
+function start(saved) {
+  if (saved && saved.pool) Object.assign(state.pool, saved.pool);
+  if (store.get("cn", false)) document.documentElement.classList.add("cn-colors");
+  window.claude?.hot?.snapshot?.(() => ({pool: state.pool}));
+  const ready = rows => {
+    D = Object.assign({}, rows[0], {stocks: rows.slice(1)});
+    D.stocks.forEach(s => { BY[s.symbol] = s; BY[s.symbol.replace(".", "-")] = s; });
+    const c = D.counts;
+    document.getElementById("asof").textContent = `数据日期 ${D.as_of}（美股收盘后）` + (D.notice ? "｜" + D.notice : "");
+    document.getElementById("regime").innerHTML = (D.market.notes || []).map(n => `<span>${esc(n)}</span>`).join("");
+    document.getElementById("n-today").textContent = D.picks.length;
+    document.getElementById("n-watch").textContent = (c.candidate || 0) + (c.tracked || 0) + (c.wait || 0);
+    document.getElementById("n-track").textContent = (D.tracking || []).length;
+    document.getElementById("n-pool").textContent = D.stocks.length;
+    route();
+  };
+  const fail = err => { document.getElementById("asof").textContent = "数据读取失败"; document.getElementById("view").innerHTML = `<div class="empty">没有读到 data.json（${esc(err && err.message || err)}）。如果每日任务还没有成功运行过，这里会是空的：到仓库的 Actions 页面手动运行一次 daily，完成后刷新本页。</div>`; };
+  if (window.__DATA__) return ready(window.__DATA__);
+  fetch("data.json", {cache: "no-store"}).then(r => { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); }).then(ready).catch(fail);
+}
+window.claude?.hot?.ready ? window.claude.hot.ready(start) : start(window.claude?.hot?.data ?? {});
+</script>
+</body>
+</html>

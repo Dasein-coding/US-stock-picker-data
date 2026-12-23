@@ -1,0 +1,1184 @@
+# -*- coding: utf-8 -*-
+"""
+Company fundamentals from SEC EDGAR XBRL facts.
+
+Input: the compact per-company structure written by the data step
+
+    {"us-gaap:Tag": {unit: [[start|None, end, value, form, last_filed, first_filed], ...]}}
+
+Output: standardised line items (annual, quarterly, trailing twelve months)
+and the ratios the screen uses.  Rules that matter:
+
+  * a period is identified by its own start and end dates, never by the
+    "fy/fp" labels of the filing it came from, and never by assuming that a
+    quarter is 91 days long (some companies use 12/12/12/16-week years, and
+    some change their fiscal year)
+  * every line item has an ordered list of candidate tags; the first tag
+    that has a value for a given period wins, period by period
+  * single quarters and trailing twelve months are built by chaining
+    reported periods end to end (and differences of year-to-date figures)
+  * a number that cannot be derived is None - nothing is guessed
+"""
+
+import bisect
+import datetime as dt
+import math
+
+# --------------------------------------------------------------------------
+# Line items: ordered candidate tags (us-gaap unless prefixed)
+# --------------------------------------------------------------------------
+FLOW = {
+    "revenue": ["Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax",
+                "RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueNet",
+                "RevenuesNetOfInterestExpense", "RegulatedAndUnregulatedOperatingRevenue",
+                "SalesRevenueGoodsNet", "RealEstateRevenueNet", "ElectricUtilityRevenue",
+                "OperatingLeasesIncomeStatementLeaseRevenue", "OperatingLeaseLeaseIncome",
+                "ifrs-full:Revenue"],
+    "cogs": ["CostOfRevenue", "CostOfGoodsAndServicesSold", "CostOfGoodsSold", "CostOfServices"],
+    "gross_profit": ["GrossProfit", "ifrs-full:GrossProfit"],
+    "rnd": ["ResearchAndDevelopmentExpense",
+            "ResearchAndDevelopmentExpenseExcludingAcquiredInProcessCost"],
+    "sga": ["SellingGeneralAndAdministrativeExpense"],
+    "operating_income": ["OperatingIncomeLoss", "ifrs-full:ProfitLossFromOperatingActivities"],
+    "da": ["DepreciationDepletionAndAmortization", "DepreciationAndAmortization",
+           "DepreciationAmortizationAndAccretionNet", "Depreciation",
+           "ifrs-full:DepreciationAndAmortisationExpense"],
+    "interest_expense": ["InterestExpense", "InterestExpenseNonoperating", "InterestExpenseDebt",
+                         "InterestExpenseOperating", "InterestExpenseBorrowings",
+                         "ifrs-full:InterestExpense", "ifrs-full:FinanceCosts",
+                         "InterestPaidNet", "InterestPaid"],
+    "pretax_income": [
+        "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
+        "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments",
+        "IncomeLossFromContinuingOperationsBeforeIncomeTaxesDomestic",
+        "ifrs-full:ProfitLossBeforeTax"],
+    "tax": ["IncomeTaxExpenseBenefit", "ifrs-full:IncomeTaxExpenseContinuingOperations"],
+    "net_income": ["NetIncomeLoss", "NetIncomeLossAvailableToCommonStockholdersBasic", "ProfitLoss",
+                   "ifrs-full:ProfitLossAttributableToOwnersOfParent", "ifrs-full:ProfitLoss"],
+    "sbc": ["ShareBasedCompensation", "AllocatedShareBasedCompensationExpense",
+            "ifrs-full:AdjustmentsForSharebasedPayments"],
+    "cfo": ["NetCashProvidedByUsedInOperatingActivities",
+            "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
+            "ifrs-full:CashFlowsFromUsedInOperatingActivities"],
+    "capex": ["PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets",
+              "PaymentsToAcquireOtherPropertyPlantAndEquipment", "PaymentsForCapitalImprovements",
+              "PaymentsToAcquireOilAndGasPropertyAndEquipment",
+              "ifrs-full:PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities"],
+    "buybacks": ["PaymentsForRepurchaseOfCommonStock", "PaymentsForRepurchaseOfEquity"],
+    "dividends": ["PaymentsOfDividends", "PaymentsOfDividendsCommonStock", "PaymentsOfOrdinaryDividends",
+                  "Dividends", "DividendsCommonStockCash", "DividendsCommonStock"],
+    "stock_issued": ["ProceedsFromIssuanceOfCommonStock", "ProceedsFromIssuanceOrSaleOfEquity",
+                     "ProceedsFromStockOptionsExercised"],
+    "provisions": ["ProvisionForLoanLeaseAndOtherLosses", "ProvisionForLoanAndLeaseLosses",
+                   "ProvisionForCreditLosses", "ProvisionForLoanLossesExpensed"],
+}
+PER_SHARE = {
+    "eps_diluted": ["EarningsPerShareDiluted", "EarningsPerShareBasic",
+                    "ifrs-full:DilutedEarningsLossPerShare", "ifrs-full:BasicEarningsLossPerShare"],
+}
+SHARE_FLOW = {
+    "shares_diluted": ["WeightedAverageNumberOfDilutedSharesOutstanding",
+                       "WeightedAverageNumberOfSharesOutstandingBasic"],
+}
+STOCK = {
+    "cash": ["CashAndCashEquivalentsAtCarryingValue",
+             "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
+             "ifrs-full:CashAndCashEquivalents"],
+    "st_investments": ["ShortTermInvestments", "MarketableSecuritiesCurrent",
+                       "AvailableForSaleSecuritiesDebtSecuritiesCurrent", "OtherShortTermInvestments",
+                       "DebtSecuritiesCurrent", "DebtSecuritiesAvailableForSaleExcludingAccruedInterestCurrent",
+                       "ifrs-full:CurrentFinancialAssets"],
+    "cash_and_sti": ["CashCashEquivalentsAndShortTermInvestments"],
+    "receivables": ["AccountsReceivableNetCurrent", "ReceivablesNetCurrent",
+                    "AccountsNotesAndLoansReceivableNetCurrent"],
+    "inventory": ["InventoryNet"],
+    "current_assets": ["AssetsCurrent", "ifrs-full:CurrentAssets"],
+    "total_assets": ["Assets", "ifrs-full:Assets"],
+    "ppe": ["PropertyPlantAndEquipmentNet",
+            "PropertyPlantAndEquipmentAndFinanceLeaseRightOfUseAssetAfterAccumulatedDepreciationAndAmortization",
+            "ifrs-full:PropertyPlantAndEquipment"],
+    "goodwill": ["Goodwill", "ifrs-full:Goodwill"],
+    "intangibles": ["IntangibleAssetsNetExcludingGoodwill", "FiniteLivedIntangibleAssetsNet"],
+    "payables": ["AccountsPayableCurrent", "AccountsPayableAndAccruedLiabilitiesCurrent"],
+    "current_liabilities": ["LiabilitiesCurrent", "ifrs-full:CurrentLiabilities"],
+    "total_liabilities": ["Liabilities", "ifrs-full:Liabilities"],
+    "liabilities_and_equity": ["LiabilitiesAndStockholdersEquity"],
+    "debt_combined": ["DebtLongtermAndShorttermCombinedAmount", "DebtAndCapitalLeaseObligations",
+                      "DebtAndFinanceLeaseObligations"],
+    "lt_debt_total": ["LongTermDebt", "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities"],
+    "lt_debt_noncurrent": ["LongTermDebtNoncurrent", "LongTermDebtAndCapitalLeaseObligations",
+                           "LongTermNotesPayable", "SeniorNotes", "ConvertibleLongTermNotesPayable",
+                           "ConvertibleDebtNoncurrent", "ConvertibleNotesPayable",
+                           "ifrs-full:NoncurrentBorrowings"],
+    "lt_debt_current": ["LongTermDebtCurrent", "LongTermDebtAndCapitalLeaseObligationsCurrent",
+                        "ConvertibleNotesPayableCurrent", "ConvertibleDebtCurrent"],
+    "finance_lease_total": ["FinanceLeaseLiability"],
+    "finance_lease_noncurrent": ["FinanceLeaseLiabilityNoncurrent"],
+    "finance_lease_current": ["FinanceLeaseLiabilityCurrent"],
+    "debt_current": ["DebtCurrent", "ifrs-full:CurrentBorrowings"],
+    "st_borrowings": ["ShortTermBorrowings", "CommercialPaper", "OtherShortTermBorrowings",
+                      "ShortTermNonBankLoansAndNotesPayable", "ShortTermBankLoansAndNotesPayable",
+                      "NotesPayableCurrent"],
+    # companies (mostly property trusts) that list each kind of borrowing on its own line
+    "notes": ["NotesPayable", "SeniorNotes", "LongTermNotesPayable", "NotesAndLoansPayable"],
+    "unsecured_debt": ["UnsecuredDebt", "UnsecuredLongTermDebt"],
+    "secured_debt": ["SecuredDebt", "SecuredLongTermDebt"],
+    "credit_line": ["LineOfCredit", "LongTermLineOfCredit"],
+    "term_loans": ["LoansPayable", "LongTermLoansPayable", "OtherBorrowings"],
+    "commercial_paper": ["CommercialPaper"],
+    "lease_total": ["OperatingLeaseLiability"],
+    "lease_noncurrent": ["OperatingLeaseLiabilityNoncurrent"],
+    "lease_current": ["OperatingLeaseLiabilityCurrent"],
+    "equity": ["StockholdersEquity", "ifrs-full:EquityAttributableToOwnersOfParent"],
+    "equity_total": ["StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
+                     "ifrs-full:Equity"],
+    "minority": ["MinorityInterest", "ifrs-full:NoncontrollingInterests"],
+    "retained_earnings": ["RetainedEarningsAccumulatedDeficit", "ifrs-full:RetainedEarnings"],
+    "preferred": ["PreferredStockValue", "PreferredStockValueOutstanding"],
+    "deferred_revenue": ["ContractWithCustomerLiabilityCurrent", "DeferredRevenueCurrent",
+                         "ContractWithCustomerLiability"],
+    "deposits": ["Deposits"],
+    "loans": ["LoansAndLeasesReceivableNetReportedAmount",
+              "FinancingReceivableExcludingAccruedInterestAfterAllowanceForCreditLoss"],
+}
+SHARE_STOCK = {
+    "shares_out": ["dei:EntityCommonStockSharesOutstanding", "CommonStockSharesOutstanding"],
+}
+
+
+
+def engine_tags():
+    """Every tag this module reads, as "taxonomy:Tag" (the data step keeps only these)."""
+    out = set()
+    for table in (FLOW, PER_SHARE, SHARE_FLOW, STOCK, SHARE_STOCK):
+        for tags in table.values():
+            for t in tags:
+                out.add(t if ":" in t else "us-gaap:" + t)
+    for t in ("us-gaap:Assets", "ifrs-full:Assets", "us-gaap:NetIncomeLoss", "ifrs-full:ProfitLoss",
+              "us-gaap:Revenues", "ifrs-full:Revenue", "us-gaap:StockholdersEquity", "ifrs-full:Equity"):
+        out.add(t)
+    return out
+
+
+DAY = dt.timedelta(days=1)
+YEAR_LO, YEAR_HI = 350, 381          # days in a "full year" period (52 or 53 weeks, leap years)
+QTR_LO, QTR_HI = 77, 120             # days in a single quarter (12 to 17 weeks)
+
+
+def to_date(s):
+    return dt.date.fromisoformat(s)
+
+
+def key(tag):
+    return tag if ":" in tag else "us-gaap:" + tag
+
+
+def safe_div(a, b):
+    if a is None or b is None or b == 0:
+        return None
+    return a / b
+
+
+def plus(*vals):
+    """Sum where missing values count as zero; None only if all are missing."""
+    have = [v for v in vals if v is not None]
+    return sum(have) if have else None
+
+
+def avg(a, b):
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return (a + b) / 2.0
+
+
+def clamp(v, lo, hi):
+    return None if v is None else max(lo, min(hi, v))
+
+
+def length(start, end):
+    return (end - start).days + 1
+
+
+# --------------------------------------------------------------------------
+# Periods of one line item
+# --------------------------------------------------------------------------
+class Flow(object):
+    """Every reported period of one line item, as date intervals.
+
+    pieces  {(start, end): value}   reported periods plus differences of
+                                    periods that share a start (or an end)
+    filed   {(start, end): date}    when the value first became public
+    """
+
+    def __init__(self, direct, additive=True):
+        self.direct = {k: v[0] for k, v in direct.items()}
+        self.tag = {k: v[2] for k, v in direct.items()}
+        self.filed = {k: v[1] for k, v in direct.items()}
+        self.refiled = {k: (v[3] if len(v) > 3 else v[1]) for k, v in direct.items()}
+        self.pieces = dict(self.direct)
+        if additive:
+            self.derive()
+        self.by_end = {}
+        for (s, e), v in self.pieces.items():
+            self.by_end.setdefault(e, []).append((s, v))
+        self.ends = sorted(self.by_end)
+
+    def derive(self):
+        """Add differences of periods that share a start or an end.
+
+        Year-to-date minus the previous year-to-date gives a quarter; full year
+        minus nine months gives the fourth quarter.  Repeated a few times so that
+        e.g. full year - Q1 - Q2 - Q3 also yields the fourth quarter.
+        """
+        for _ in range(3):
+            by_start, by_end = {}, {}
+            for (s, e), v in self.pieces.items():
+                by_start.setdefault(s, []).append((e, v))
+                by_end.setdefault(e, []).append((s, v))
+            added = {}
+            for s, lst in by_start.items():          # same start: later minus earlier
+                lst.sort()
+                for (e1, v1), (e2, v2) in zip(lst, lst[1:]):
+                    k = (e1 + DAY, e2)
+                    if 20 <= (e2 - e1).days <= 300 and k not in self.pieces and k not in added:
+                        added[k] = (v2 - v1, max(self.filed.get((s, e1)) or "", self.filed.get((s, e2)) or ""))
+            for e, lst in by_end.items():            # same end: longer minus shorter
+                lst.sort()
+                for (s1, v1), (s2, v2) in zip(lst, lst[1:]):
+                    k = (s1, s2 - DAY)
+                    if 20 <= (s2 - s1).days <= 300 and k not in self.pieces and k not in added:
+                        added[k] = (v1 - v2, max(self.filed.get((s1, e)) or "", self.filed.get((s2, e)) or ""))
+            if not added:
+                break
+            for k, (v, f) in added.items():
+                self.pieces[k] = v
+                self.filed[k] = f
+
+    # ---- look-ups --------------------------------------------------------
+    def latest_end(self):
+        ends = [e for (s, e) in self.direct if length(s, e) <= YEAR_HI]
+        return max(ends) if ends else None
+
+    def annual(self):
+        """{period_end: value} for periods of about one year."""
+        out, how_close = {}, {}
+        for (s, e), v in self.direct.items():
+            n = length(s, e)
+            if YEAR_LO <= n <= YEAR_HI:
+                gap = abs(n - 365)
+                if e not in out or gap < how_close[e]:
+                    out[e], how_close[e] = v, gap
+        return out
+
+    def quarter(self, end, tolerance=0):
+        """Single-quarter value ending at `end` -> (value, start) or (None, None)."""
+        best = None
+        for e in self.near(end, tolerance):
+            for s, v in self.by_end.get(e, ()):
+                n = length(s, e)
+                if QTR_LO <= n <= QTR_HI:
+                    direct = (s, e) in self.direct
+                    rank = (abs((e - end).days), 0 if direct else 1, abs(n - 91))
+                    if best is None or rank < best[0]:
+                        best = (rank, v, s)
+        return (None, None) if best is None else (best[1], best[2])
+
+    def near(self, date, tolerance):
+        if tolerance == 0:
+            return [date] if date in self.by_end else []
+        lo = bisect.bisect_left(self.ends, date - dt.timedelta(days=tolerance))
+        hi = bisect.bisect_right(self.ends, date + dt.timedelta(days=tolerance))
+        return self.ends[lo:hi]
+
+    def trailing(self, end, lo=YEAR_LO, hi=YEAR_HI, max_parts=6):
+        """Sum of end-to-end periods covering about one year up to `end`.
+
+        Returns (value, days_covered, number_of_parts, known_since) or None.
+        """
+        best = [None]
+
+        def walk(e, days, total, parts, filed):
+            for s, v in self.by_end.get(e, ()):
+                d = days + length(s, e)
+                if d > hi:
+                    continue
+                f = max(filed, self.filed.get((s, e)) or "")
+                if d >= lo:
+                    rank = (parts + 1, abs(d - 365))
+                    if best[0] is None or rank < best[0][0]:
+                        best[0] = (rank, total + v, d, parts + 1, f)
+                elif parts + 1 < max_parts:
+                    walk(s - DAY, d, total + v, parts + 1, f)
+
+        walk(end, 0, 0.0, 0, "")
+        if best[0] is None:
+            return None
+        return best[0][1], best[0][2], best[0][3], best[0][4]
+
+    def ttm(self, end):
+        """Trailing twelve months at `end`; a 330-400 day chain is scaled to 365 days."""
+        t = self.trailing(end)
+        if t is not None:
+            return t[0]
+        t = self.trailing(end, 330, 400)
+        if t is not None:
+            return t[0] * 365.0 / t[1]
+        return None
+
+
+class Company(object):
+    """All periods of one company."""
+
+    def __init__(self, facts, currency=None):
+        self.facts = facts or {}
+        self.currency = currency or self.detect_currency()
+        self.cache = {}
+
+    # ---- units -----------------------------------------------------------
+    def detect_currency(self):
+        counts = {}
+        for tag in ("us-gaap:Assets", "ifrs-full:Assets", "us-gaap:NetIncomeLoss",
+                    "ifrs-full:ProfitLoss", "us-gaap:Revenues", "ifrs-full:Revenue",
+                    "us-gaap:StockholdersEquity", "ifrs-full:Equity"):
+            for unit, rows in (self.facts.get(tag) or {}).items():
+                if len(unit) == 3 and unit.isupper():
+                    counts[unit] = counts.get(unit, 0) + len(rows)
+        if not counts:
+            return "USD"
+        return max(counts.items(), key=lambda kv: kv[1])[0]
+
+    def rows(self, tag, kind):
+        units = self.facts.get(key(tag)) or {}
+        if not units:
+            return []
+        want = {"money": self.currency, "shares": "shares",
+                "per_share": self.currency + "/shares"}.get(kind, "pure")
+        return units.get(want, [])
+
+    # ---- flows -----------------------------------------------------------
+    def flow(self, name):
+        if name in self.cache:
+            return self.cache[name]
+        if name in FLOW:
+            tags, kind, additive = FLOW[name], "money", True
+        elif name in PER_SHARE:
+            tags, kind, additive = PER_SHARE[name], "per_share", True
+        else:
+            tags, kind, additive = SHARE_FLOW[name], "shares", False
+        direct = {}
+        for tag in list(tags) + ["yq:" + name]:      # "yq:" rows: supplement from the quote source
+            for row in self.rows(tag, kind):
+                if row[0] is None or row[2] is None:
+                    continue
+                k = (to_date(row[0]), to_date(row[1]))
+                if k[1] < k[0] or k in direct:
+                    continue                         # an earlier (preferred) tag has this period
+                direct[k] = (float(row[2]), row[5] or row[4] or "", tag, row[4] or row[5] or "")
+        f = Flow(direct, additive)
+        self.cache[name] = f
+        return f
+
+    def latest_end(self):
+        """End date of the most recent reported period."""
+        ends = [self.flow(n).latest_end() for n in ("net_income", "revenue", "cfo", "pretax_income")]
+        ends = [e for e in ends if e is not None]
+        return max(ends) if ends else None
+
+    def fiscal_years(self):
+        """Fiscal year end dates (ascending)."""
+        votes = {}
+        for n in ("net_income", "revenue", "cfo", "pretax_income", "operating_income"):
+            for e in self.flow(n).annual():
+                votes[e] = votes.get(e, 0) + 1
+        out = []
+        for e in sorted(votes):
+            if out and (e - out[-1]).days < 200:     # the same year end reported twice
+                if votes[e] > votes[out[-1]]:
+                    out[-1] = e
+                continue
+            out.append(e)
+        return out
+
+    def year_ago(self, name, end):
+        """The period end of `name` about one year before `end` (same point of the year)."""
+        f = self.flow(name)
+        cands = f.near(end - dt.timedelta(days=364), 12)
+        if not cands:
+            return None
+        return min(cands, key=lambda e: abs((end - e).days - 364))
+
+    # ---- balances --------------------------------------------------------
+    def stock(self, name):
+        if ("s", name) in self.cache:
+            return self.cache[("s", name)]
+        if name in STOCK:
+            tags, kind = STOCK[name], "money"
+        else:
+            tags, kind = SHARE_STOCK[name], "shares"
+        out, used = {}, {}
+        for tag in list(tags) + ["yq:" + name]:
+            for row in self.rows(tag, kind):
+                if row[0] is not None or row[2] is None:
+                    continue
+                d = to_date(row[1])
+                if d not in out:
+                    out[d] = float(row[2])
+                    used[d] = tag
+        self.cache[("s", name)] = out
+        self.cache[("tag", name)] = used
+        return out
+
+    def tag_at(self, name, date, tolerance=10):
+        """Name of the tag that supplies `name` at `date` ("" when there is none)."""
+        self.stock(name)
+        used = self.cache[("tag", name)]
+        if date in used:
+            return used[date]
+        near = [d for d in used if abs((d - date).days) <= tolerance]
+        return used[min(near, key=lambda d: abs((d - date).days))] if near else ""
+
+    def at(self, name, date, tolerance=10):
+        """Balance at `date` (nearest reported date within `tolerance` days)."""
+        if date is None:
+            return None
+        s = self.stock(name)
+        if date in s:
+            return s[date]
+        best = None
+        for d, v in s.items():
+            gap = abs((d - date).days)
+            if gap <= tolerance and (best is None or gap < best[0]):
+                best = (gap, v)
+        return None if best is None else best[1]
+
+    def latest_stock(self, name, not_after=None):
+        s = self.stock(name)
+        dates = [d for d in s if not_after is None or d <= not_after]
+        if not dates:
+            return None, None
+        d = max(dates)
+        return d, s[d]
+
+    # ---- composite balances ----------------------------------------------
+    def at_max(self, name, date, tolerance=10):
+        """Largest of the candidate tags at a date (for items where companies use several
+        overlapping tags and the first one found may be only a part)."""
+        best = None
+        for tag in STOCK[name]:
+            for row in self.rows(tag, "money"):
+                if row[0] is None and row[2] is not None and abs((to_date(row[1]) - date).days) <= tolerance:
+                    v = float(row[2])
+                    if best is None or v > best:
+                        best = v
+        return best
+
+    def debt_exact(self, date):
+        """Interest-bearing debt at one balance-sheet date, without operating leases.
+
+        Companies tag debt in several ways, so several constructions are tried and the
+        largest is used (the usual error is to miss a part, not to count one twice).
+        Returns (value, complete); `complete` is False when only short-term parts were found.
+        """
+        lt_total = self.at("lt_debt_total", date)
+        lt_non = self.at("lt_debt_noncurrent", date)
+        lt_cur = self.at("lt_debt_current", date)
+        debt_cur = self.at("debt_current", date)
+        st = self.at("st_borrowings", date)
+        full = []
+        combined = self.at("debt_combined", date)
+        if combined is not None:
+            full.append(combined)
+        if lt_total is not None:                     # "LongTermDebt" normally includes the current part
+            extra = st if st is not None else (
+                (debt_cur - lt_cur) if debt_cur is not None and lt_cur is not None and debt_cur >= lt_cur else None)
+            full.append(plus(lt_total, extra))
+        if lt_non is not None:
+            current = debt_cur if debt_cur is not None else plus(lt_cur, st)
+            full.append(plus(lt_non, current))
+        notes = self.at_max("notes", date)
+        unsecured = self.at("unsecured_debt", date)
+        secured = self.at("secured_debt", date)
+        if notes is not None or unsecured is not None or secured is not None:
+            lines = plus(notes, self.at("credit_line", date), self.at("term_loans", date),
+                         self.at("commercial_paper", date))
+            full.append(plus(max(lines or 0.0, unsecured or 0.0), secured))
+        # finance (capital) leases are borrowings too; add them unless the debt tags used
+        # already say they include them
+        fin = self.at("finance_lease_total", date)
+        if fin is None:
+            fin = plus(self.at("finance_lease_noncurrent", date), self.at("finance_lease_current", date))
+        inside = any("Lease" in self.tag_at(n, date) for n in ("debt_combined", "lt_debt_total", "lt_debt_noncurrent"))
+        if inside:
+            fin = None
+        if full:
+            return plus(max(full), fin), True
+        current = debt_cur if debt_cur is not None else plus(lt_cur, st)
+        return current, False
+
+    def debt_dates(self):
+        if "debt_dates" not in self.cache:
+            dates = set()
+            for name in ("debt_combined", "lt_debt_total", "lt_debt_noncurrent", "notes", "unsecured_debt",
+                         "secured_debt", "debt_current", "lt_debt_current", "st_borrowings"):
+                dates.update(self.stock(name) if name != "notes" else
+                             [to_date(r[1]) for tag in STOCK["notes"] for r in self.rows(tag, "money") if r[0] is None])
+            self.cache["debt_dates"] = sorted(dates)
+        return self.cache["debt_dates"]
+
+    def total_debt(self, date, max_age=400):
+        """Debt at `date`, or the latest complete figure up to `max_age` days earlier.
+
+        Some companies give the long-term part only once a year (or under their own tag
+        in quarterly reports); a slightly old complete figure is better than a part.
+        Returns (value, as_of_date) - (None, None) when nothing is known.
+        """
+        k = ("debt", date, max_age)
+        if k in self.cache:
+            return self.cache[k]
+        value, complete = self.debt_exact(date)
+        out = (value, date) if complete else None
+        if out is None:
+            for d in reversed(self.debt_dates()):
+                if d >= date:
+                    continue
+                if (date - d).days > max_age:
+                    break
+                v, ok = self.debt_exact(d)
+                if ok:
+                    out = (v, d)
+                    break
+            if out is None:
+                # no long-term borrowings reported anywhere near: the short-term part is all there is
+                out = (value, date) if value is not None else (None, None)
+        self.cache[k] = out
+        return out
+
+    def lease_liabilities(self, date):
+        """Operating lease liabilities (current plus non-current) at a date."""
+        total = self.at("lease_total", date)
+        if total is not None:
+            return total
+        return plus(self.at("lease_noncurrent", date), self.at("lease_current", date))
+
+    def liquidity(self, date):
+        """Cash plus short-term investments."""
+        both = self.at("cash_and_sti", date)
+        own = plus(self.at("cash", date), self.at_max("st_investments", date))
+        if both is None:
+            return own
+        return both if own is None else max(both, own)
+
+    def equity_all(self, date):
+        total = self.at("equity_total", date)
+        if total is not None:
+            return total
+        return plus(self.at("equity", date), self.at("minority", date))
+
+    def liabilities(self, date):
+        v = self.at("total_liabilities", date)
+        if v is not None:
+            return v
+        both, eq = self.at("liabilities_and_equity", date), self.equity_all(date)
+        if both is None:
+            both = self.at("total_assets", date)
+        return None if both is None or eq is None else both - eq
+
+
+# --------------------------------------------------------------------------
+# Ratios
+# --------------------------------------------------------------------------
+def growth(new, old):
+    if new is None or old is None or old <= 0:
+        return None
+    return new / old - 1.0
+
+
+def cagr(new, old, years):
+    if new is None or old is None or old <= 0 or new <= 0 or years <= 0:
+        return None
+    return (new / old) ** (1.0 / years) - 1.0
+
+
+def median(vals):
+    v = sorted(x for x in vals if x is not None)
+    if not v:
+        return None
+    m = len(v) // 2
+    return v[m] if len(v) % 2 else (v[m - 1] + v[m]) / 2.0
+
+
+def stdev(vals):
+    v = [x for x in vals if x is not None]
+    if len(v) < 3:
+        return None
+    mu = sum(v) / len(v)
+    return math.sqrt(sum((x - mu) ** 2 for x in v) / len(v))
+
+
+ANNUAL_ITEMS = ("revenue", "cogs", "gross_profit", "operating_income", "da", "interest_expense",
+                "pretax_income", "tax", "net_income", "sbc", "cfo", "capex", "buybacks", "dividends",
+                "stock_issued", "rnd", "sga", "provisions")
+BALANCE_ITEMS = ("receivables", "inventory", "current_assets", "total_assets", "ppe", "goodwill",
+                 "intangibles", "payables", "current_liabilities", "equity", "retained_earnings",
+                 "deposits", "loans", "deferred_revenue")
+
+
+def year_snapshot(co, fy_end):
+    """Standardised figures for one completed fiscal year."""
+    s = {"fy_end": fy_end.isoformat()}
+    for name in ANNUAL_ITEMS:
+        s[name] = co.flow(name).annual().get(fy_end)
+    s["eps_diluted"] = co.flow("eps_diluted").annual().get(fy_end)
+    s["shares_diluted"] = co.flow("shares_diluted").annual().get(fy_end)
+    if s["gross_profit"] is None and s["revenue"] is not None and s["cogs"] is not None:
+        s["gross_profit"] = s["revenue"] - s["cogs"]
+    for name in BALANCE_ITEMS:
+        s[name] = co.at(name, fy_end)
+    s["total_liabilities"] = co.liabilities(fy_end)
+    s["debt"], _ = co.total_debt(fy_end)
+    s["cash"] = co.liquidity(fy_end)
+    s["equity_all"] = co.equity_all(fy_end)
+    due = co.at("debt_current", fy_end)
+    s["current_debt"] = due if due is not None else plus(co.at("lt_debt_current", fy_end), co.at("st_borrowings", fy_end))
+    s["capital"] = capital_employed(s["total_assets"], s["cash"], s["current_liabilities"], s["current_debt"])
+    s["capital_fin"] = capital_financing(s["debt"], s["equity_all"], s["cash"])
+    s["fcf"] = None if s["cfo"] is None else s["cfo"] - (s["capex"] or 0.0)
+    s["ebit"] = ebit_of(s["operating_income"], s["pretax_income"], s["interest_expense"], s["net_income"], s["tax"])
+    s["ebitda"] = None if s["ebit"] is None else s["ebit"] + (s["da"] or 0.0)
+    return s
+
+
+def ebit_of(operating_income, pretax, interest, net_income=None, tax=None):
+    """Operating profit; when a company does not tag it, pre-tax profit plus interest
+    (pre-tax profit itself falls back to net income plus tax)."""
+    if operating_income is not None:
+        return operating_income
+    if pretax is None and net_income is not None:
+        pretax = net_income + (tax or 0.0)
+    if pretax is not None:
+        return pretax + (interest or 0.0)
+    return None
+
+
+def capital_employed(total_assets, cash, current_liabilities, current_debt):
+    """Invested capital, operating approach: assets less cash less non-interest-bearing
+    current liabilities.  It does not depend on how long-term debt happens to be tagged."""
+    if total_assets is None or current_liabilities is None:
+        return None
+    return total_assets - (cash or 0.0) - (current_liabilities - (current_debt or 0.0))
+
+
+def capital_financing(debt, equity_all, cash):
+    """Invested capital, financing approach (for balance sheets without a current /
+    non-current split): debt plus equity less cash."""
+    if equity_all is None or debt is None:
+        return None
+    return debt + equity_all - (cash or 0.0)
+
+
+def tax_rate(tax, pretax):
+    r = safe_div(tax, pretax)
+    if r is None or pretax is None or pretax <= 0:
+        return 0.21
+    return clamp(r, 0.0, 0.35)
+
+
+def invested_capital(debt, equity_all, cash):
+    if equity_all is None:
+        return None
+    return (debt or 0.0) + equity_all - (cash or 0.0)
+
+
+def roic_value(ebit, tax, pretax, ic_now, ic_prev):
+    """After-tax operating profit over average invested capital."""
+    if ebit is None:
+        return None
+    ic = avg(ic_now, ic_prev)
+    if ic is None or ic <= 0:
+        return None
+    return ebit * (1.0 - tax_rate(tax, pretax)) / ic
+
+
+def piotroski(cur, prev):
+    """Nine-point F-score from two consecutive annual snapshots.  Returns (score, tests used)."""
+    tests = []
+    ta, ta_prev = cur["total_assets"], prev["total_assets"]
+    roa = safe_div(cur["net_income"], ta)
+    roa_prev = safe_div(prev["net_income"], ta_prev)
+    tests.append(None if roa is None else roa > 0)
+    tests.append(None if cur["cfo"] is None else cur["cfo"] > 0)
+    tests.append(None if roa is None or roa_prev is None else roa > roa_prev)
+    tests.append(None if cur["cfo"] is None or cur["net_income"] is None else cur["cfo"] > cur["net_income"])
+    lev, lev_prev = safe_div(cur["debt"], ta), safe_div(prev["debt"], ta_prev)
+    tests.append(None if lev is None or lev_prev is None else lev <= lev_prev)
+    cr = safe_div(cur["current_assets"], cur["current_liabilities"])
+    cr_prev = safe_div(prev["current_assets"], prev["current_liabilities"])
+    tests.append(None if cr is None or cr_prev is None else cr > cr_prev)
+    sh, sh_prev = cur["shares_diluted"], prev["shares_diluted"]
+    tests.append(None if sh is None or sh_prev is None else sh <= sh_prev * 1.005)
+    gm, gm_prev = safe_div(cur["gross_profit"], cur["revenue"]), safe_div(prev["gross_profit"], prev["revenue"])
+    tests.append(None if gm is None or gm_prev is None else gm > gm_prev)
+    at_, at_prev = safe_div(cur["revenue"], ta), safe_div(prev["revenue"], ta_prev)
+    tests.append(None if at_ is None or at_prev is None else at_ > at_prev)
+    used = [t for t in tests if t is not None]
+    if len(used) < 6:
+        return None, len(used)
+    # scale to nine points when a test (often current ratio or gross margin) is not available
+    return round(sum(1 for t in used if t) * 9.0 / len(used), 1), len(used)
+
+
+def beneish(cur, prev):
+    """Beneish M-score (eight variables).  Above -1.78 suggests possible earnings management."""
+    try:
+        dsri = (cur["receivables"] / cur["revenue"]) / (prev["receivables"] / prev["revenue"])
+        gmi = (prev["gross_profit"] / prev["revenue"]) / (cur["gross_profit"] / cur["revenue"])
+        soft = lambda s: 1.0 - ((s["current_assets"] + s["ppe"]) / s["total_assets"])      # noqa: E731
+        aqi = soft(cur) / soft(prev) if soft(prev) > 0 else 1.0
+        sgi = cur["revenue"] / prev["revenue"]
+        dep = lambda s: s["da"] / (s["da"] + s["ppe"])                                     # noqa: E731
+        depi = dep(prev) / dep(cur)
+        sgai = ((cur["sga"] / cur["revenue"]) / (prev["sga"] / prev["revenue"])
+                if cur.get("sga") and prev.get("sga") else 1.0)
+        lev = lambda s: s["total_liabilities"] / s["total_assets"]                         # noqa: E731
+        lvgi = lev(cur) / lev(prev)
+        tata = (cur["net_income"] - cur["cfo"]) / cur["total_assets"]
+    except (TypeError, ZeroDivisionError):
+        return None
+    m = (-4.84 + 0.92 * dsri + 0.528 * gmi + 0.404 * aqi + 0.892 * sgi + 0.115 * depi
+         - 0.172 * sgai + 4.679 * tata - 0.327 * lvgi)
+    return round(m, 2)
+
+
+def altman(s, market_cap):
+    """Altman Z-score for non-financial companies."""
+    try:
+        ta = s["total_assets"]
+        wc = s["current_assets"] - s["current_liabilities"]
+        z = (1.2 * wc / ta + 1.4 * s["retained_earnings"] / ta + 3.3 * s["operating_income"] / ta
+             + 0.6 * market_cap / s["total_liabilities"] + 1.0 * s["revenue"] / ta)
+    except (TypeError, ZeroDivisionError):
+        return None
+    return round(z, 2)
+
+
+TTM_ITEMS = ("revenue", "cogs", "gross_profit", "operating_income", "da", "interest_expense",
+             "pretax_income", "tax", "net_income", "sbc", "cfo", "capex", "buybacks", "dividends",
+             "stock_issued", "rnd", "sga", "provisions")
+
+
+def ttm_block(co, end):
+    """Trailing-twelve-month figures at a period end."""
+    t = {name: co.flow(name).ttm(end) for name in TTM_ITEMS}
+    if t["gross_profit"] is None and t["revenue"] is not None and t["cogs"] is not None:
+        t["gross_profit"] = t["revenue"] - t["cogs"]
+    t["fcf"] = None if t["cfo"] is None else t["cfo"] - (t["capex"] or 0.0)
+    t["ebit"] = ebit_of(t["operating_income"], t["pretax_income"], t["interest_expense"], t["net_income"], t["tax"])
+    t["ebit_estimated"] = t["operating_income"] is None and t["ebit"] is not None
+    t["ebitda"] = None if t["ebit"] is None else t["ebit"] + (t["da"] or 0.0)
+    t["eps"] = co.flow("eps_diluted").ttm(end)
+    return t
+
+
+def balance_block(co, end):
+    b = {name: co.at(name, end) for name in BALANCE_ITEMS}
+    b["total_liabilities"] = co.liabilities(end)
+    b["debt"], as_of = co.total_debt(end)
+    b["debt_as_of"] = None if as_of is None else as_of.isoformat()
+    b["cash"] = co.liquidity(end)
+    b["equity_all"] = co.equity_all(end)
+    b["minority"] = co.at("minority", end)
+    b["preferred"] = co.at("preferred", end)
+    due = co.at("debt_current", end)
+    b["debt_due_1y"] = due if due is not None else plus(co.at("lt_debt_current", end), co.at("st_borrowings", end))
+    b["net_debt"] = None if b["debt"] is None and b["cash"] is None else (b["debt"] or 0.0) - (b["cash"] or 0.0)
+    b["capital"] = capital_employed(b["total_assets"], b["cash"], b["current_liabilities"], b["debt_due_1y"])
+    b["capital_fin"] = capital_financing(b["debt"], b["equity_all"], b["cash"])
+    b["lease_liabilities"] = co.lease_liabilities(end)
+    return b
+
+
+def diluted_shares(co, end):
+    """Weighted diluted shares of the latest quarter (else of the latest longer period)."""
+    return diluted_shares_filed(co, end)[0]
+
+
+def diluted_shares_filed(co, end):
+    """(shares, date of the filing the figure comes from) - the filing date tells on which
+    share basis the figure is stated when the company has split its stock since."""
+    f = co.flow("shares_diluted")
+    v, start = f.quarter(end)
+    if v is not None:
+        return v, f.refiled.get((start, end), "")
+    for e in reversed([x for x in f.ends if x <= end][-6:]):
+        for s, x in f.by_end[e]:
+            return x, f.refiled.get((s, e), "")
+    return None, ""
+
+
+def analyze(facts, price=None, shares_hint=None, today=None, overlay=None):
+    """All fundamental figures for one company.
+
+    facts        compact EDGAR facts for the company
+    price        latest share price (for market value based ratios); may be None
+    shares_hint  share count from the quote source (used for market value when given)
+    overlay      optional current figures from the quote source, used in preference to the
+                 XBRL balance sheet where tags vary too much between companies:
+                 {"market_cap", "enterprise_value", "total_debt", "total_cash"}
+    Returns a dict; values that cannot be computed are None.
+    """
+    overlay = overlay or {}
+    co = Company(facts)
+    fys = co.fiscal_years()
+    out = {"currency": co.currency, "fiscal_year_ends": [e.isoformat() for e in fys[-12:]]}
+    end = co.latest_end()
+    if end is None or len(fys) < 2:
+        out["error"] = "fewer than two fiscal years of data"
+        return out
+    today = today or dt.date.today()
+    out["latest_period_end"] = end.isoformat()
+    out["latest_is_fiscal_year_end"] = end in fys
+    out["data_age_days"] = (today - end).days
+    f_ni = co.flow("net_income")
+    known = [f_ni.filed.get(k) for k in f_ni.direct if k[1] == end]
+    out["latest_filed"] = min([k for k in known if k], default=None)
+    # where the newest period comes from ("quote" = supplemented, see normalize.statement_facts)
+    newest = [co.flow(n).tag.get(k, "") for n in ("net_income", "revenue") for k in co.flow(n).direct if k[1] == end]
+    out["latest_source"] = "quote" if newest and all(t.startswith("yq:") for t in newest) else "sec"
+
+    # ---- annual history
+    snaps = [year_snapshot(co, e) for e in fys[-11:]]
+    snaps = [s for s in snaps if s["net_income"] is not None or s["revenue"] is not None]
+    out["years"] = len(snaps)
+    if len(snaps) < 2:
+        out["error"] = "fewer than two usable fiscal years"
+        return out
+    last_fy, prev_fy = snaps[-1], snaps[-2]
+
+    # ---- trailing twelve months, now and one year earlier
+    t = ttm_block(co, end)
+    out["ttm"] = t
+    prior_end = co.year_ago("net_income", end) or co.year_ago("revenue", end) or co.year_ago("cfo", end)
+    if prior_end is not None:
+        tp = ttm_block(co, prior_end)
+    else:
+        tp = {}
+    out["ttm_year_ago"] = {k: tp.get(k) for k in ("revenue", "operating_income", "net_income", "eps", "cfo", "fcf")}
+
+    # ---- balance sheet at the latest period
+    b = balance_block(co, end)
+    out["balance"] = b
+
+    # ---- share count
+    sh_date, shares = co.latest_stock("shares_out")
+    diluted = diluted_shares(co, end)
+    if shares is None or (sh_date is not None and (end - sh_date).days > 200):
+        shares, sh_date = diluted, end
+    out["shares_reported"] = shares
+    out["shares_as_of"] = None if sh_date is None else sh_date.isoformat()
+    out["shares_diluted"] = diluted
+    if shares_hint:
+        shares = shares_hint
+    out["shares"] = shares
+
+    # ---- profitability and returns
+    m = {}
+    m["gross_margin"] = safe_div(t["gross_profit"], t["revenue"])
+    m["operating_margin"] = safe_div(t["ebit"], t["revenue"])
+    m["net_margin"] = safe_div(t["net_income"], t["revenue"])
+    m["fcf_margin"] = safe_div(t["fcf"], t["revenue"])
+    m["sbc_to_revenue"] = safe_div(t["sbc"], t["revenue"])
+    m["fcf_after_sbc_margin"] = safe_div(None if t["fcf"] is None else t["fcf"] - (t["sbc"] or 0.0), t["revenue"])
+    m["fcf_conversion"] = safe_div(t["fcf"], t["net_income"]) if (t["net_income"] or 0) > 0 else None
+    m["cfo_to_net_income"] = safe_div(t["cfo"], t["net_income"]) if (t["net_income"] or 0) > 0 else None
+    year_ago = end - dt.timedelta(days=364)
+    cap = "capital" if b["capital"] is not None else "capital_fin"
+    m["capital_basis"] = "operating" if cap == "capital" else "financing"
+    ic_now = b[cap]
+    ic_prev = balance_block(co, co.year_ago("net_income", end) or year_ago)[cap]
+    if t["tax"] is not None and t["pretax_income"] is not None:
+        tax_now, pretax_now = t["tax"], t["pretax_income"]
+    else:                                           # no interim tax data: use the last full year
+        tax_now, pretax_now = last_fy["tax"], last_fy["pretax_income"]
+    m["tax_rate_used"] = tax_rate(tax_now, pretax_now)
+    m["roic"] = roic_value(t["ebit"], tax_now, pretax_now, ic_now, ic_prev)
+    m["ebit_margin"] = safe_div(t["ebit"], t["revenue"])
+    eq_avg = avg(b["equity"], co.at("equity", year_ago))
+    m["roe"] = safe_div(t["net_income"], eq_avg) if eq_avg and eq_avg > 0 else None
+    ta_avg = avg(b["total_assets"], co.at("total_assets", year_ago))
+    m["roa"] = safe_div(t["net_income"], ta_avg)
+    m["gross_profit_to_assets"] = safe_div(t["gross_profit"], ta_avg)
+    m["accruals_ratio"] = safe_div(None if t["net_income"] is None or t["cfo"] is None
+                                   else t["net_income"] - t["cfo"], ta_avg)
+    m["asset_turnover"] = safe_div(t["revenue"], ta_avg)
+
+    # history of annual ratios (for stability and "own normal" comparisons)
+    roic_hist, roe_hist, om_hist, gm_hist, fcfm_hist = [], [], [], [], []
+    for i, s in enumerate(snaps):
+        om_hist.append(safe_div(s["ebit"], s["revenue"]))
+        gm_hist.append(safe_div(s["gross_profit"], s["revenue"]))
+        fcfm_hist.append(safe_div(s["fcf"], s["revenue"]))
+        if i == 0:
+            roic_hist.append(None)
+            roe_hist.append(None)
+            continue
+        p = snaps[i - 1]
+        roic_hist.append(roic_value(s["ebit"], s["tax"], s["pretax_income"], s[cap], p[cap]))
+        e_avg = avg(s["equity"], p["equity"])
+        roe_hist.append(safe_div(s["net_income"], e_avg) if e_avg and e_avg > 0 else None)
+    rnd = lambda xs: [None if v is None else round(v, 4) for v in xs[-10:]]                 # noqa: E731
+    m["roic_5y_median"] = median(roic_hist[-5:])
+    m["roic_history"] = rnd(roic_hist)
+    m["roe_5y_median"] = median(roe_hist[-5:])
+    m["roe_history"] = rnd(roe_hist)
+    m["operating_margin_5y_median"] = median(om_hist[-5:])
+    m["operating_margin_5y_stdev"] = stdev(om_hist[-5:])
+    m["operating_margin_history"] = rnd(om_hist)
+    m["gross_margin_5y_median"] = median(gm_hist[-5:])
+    m["gross_margin_history"] = rnd(gm_hist)
+    m["fcf_margin_5y_median"] = median(fcfm_hist[-5:])
+    fcf5 = [s["fcf"] for s in snaps[-5:]]
+    m["fcf_positive_years_5"] = sum(1 for v in fcf5 if v is not None and v > 0)
+    m["fcf_years_available_5"] = sum(1 for v in fcf5 if v is not None)
+    ni5 = [s["net_income"] for s in snaps[-5:]]
+    m["profit_positive_years_5"] = sum(1 for v in ni5 if v is not None and v > 0)
+    m["profit_years_available_5"] = sum(1 for v in ni5 if v is not None)
+    out["profitability"] = m
+
+    # ---- balance sheet strength
+    h = {}
+    pos_ebitda = t["ebitda"] is not None and t["ebitda"] > 0
+    # current debt and cash: the quote source's standardised totals when available
+    # (its debt figure includes lease obligations, so operating leases are taken out again)
+    if overlay.get("total_debt") is not None:
+        debt_now = max(0.0, overlay["total_debt"] - (b["lease_liabilities"] or 0.0))
+        h["debt_source"] = "quote"
+        # does the filing-based figure agree?  (decides whether its history can be trusted)
+        base = (overlay.get("market_cap") or 0.0) + debt_now
+        gap = abs((b["debt"] or 0.0) - debt_now)
+        h["xbrl_debt_gap_to_ev"] = safe_div(gap, base)
+        h["xbrl_debt_agrees"] = base > 0 and gap / base <= 0.05
+    else:
+        debt_now, h["debt_source"] = b["debt"], "xbrl"
+        # sanity check against the interest bill: debt far below interest / 12% is incomplete
+        implied = None if not t["interest_expense"] else t["interest_expense"] / 0.12
+        h["xbrl_debt_agrees"] = None if b["debt"] is None else not (implied and b["debt"] < implied)
+    cash_now = overlay["total_cash"] if overlay.get("total_cash") is not None else b["cash"]
+    h["debt"], h["cash"] = debt_now, cash_now
+    h["net_debt"] = None if debt_now is None and cash_now is None else (debt_now or 0.0) - (cash_now or 0.0)
+    h["net_debt_to_ebitda"] = safe_div(h["net_debt"], t["ebitda"]) if pos_ebitda and debt_now is not None else None
+    h["debt_to_ebitda"] = safe_div(debt_now, t["ebitda"]) if pos_ebitda else None
+    if t["interest_expense"] and t["interest_expense"] > 0 and t["ebit"] is not None:
+        h["interest_coverage"] = t["ebit"] / t["interest_expense"]
+    else:
+        h["interest_coverage"] = None
+    h["has_interest_data"] = t["interest_expense"] is not None
+    h["current_ratio"] = safe_div(b["current_assets"], b["current_liabilities"])
+    h["debt_to_equity"] = safe_div(debt_now, b["equity_all"]) if (b["equity_all"] or 0) > 0 else None
+    h["equity_to_assets"] = safe_div(b["equity_all"], b["total_assets"])
+    h["debt_due_1y_to_cash"] = safe_div(b["debt_due_1y"], cash_now)
+    h["goodwill_to_assets"] = safe_div(plus(b["goodwill"], b["intangibles"]), b["total_assets"])
+    h["net_cash"] = None if h["net_debt"] is None else h["net_debt"] < 0
+    out["health"] = h
+
+    # ---- growth
+    g = {}
+    rev = [s["revenue"] for s in snaps]
+    eps = [s["eps_diluted"] for s in snaps]
+    g["revenue_cagr_3y"] = cagr(rev[-1], rev[-4], 3) if len(rev) >= 4 else None
+    g["revenue_cagr_5y"] = cagr(rev[-1], rev[-6], 5) if len(rev) >= 6 else None
+    g["eps_cagr_3y"] = cagr(eps[-1], eps[-4], 3) if len(eps) >= 4 else None
+    g["eps_cagr_5y"] = cagr(eps[-1], eps[-6], 5) if len(eps) >= 6 else None
+    yoy = [growth(rev[i], rev[i - 1]) for i in range(1, len(rev))]
+    g["revenue_growth_years_positive_5"] = sum(1 for v in yoy[-5:] if v is not None and v > 0)
+    g["revenue_growth_stdev_5y"] = stdev(yoy[-5:])
+
+    def quarter_yoy(name, back=0):
+        """Year-on-year growth of the latest single quarter (back=1: the quarter before it)."""
+        f = co.flow(name)
+        e = end
+        for _ in range(back):
+            _, start = f.quarter(e)
+            if start is None:
+                return None
+            e = start - DAY
+        cur, _ = f.quarter(e)
+        old, _ = f.quarter(e - dt.timedelta(days=364), 12)
+        return growth(cur, old)
+
+    g["revenue_yoy_latest_q"] = quarter_yoy("revenue")
+    g["revenue_yoy_prior_q"] = quarter_yoy("revenue", 1)
+    g["revenue_acceleration"] = (None if g["revenue_yoy_latest_q"] is None or g["revenue_yoy_prior_q"] is None
+                                 else g["revenue_yoy_latest_q"] - g["revenue_yoy_prior_q"])
+    g["eps_yoy_latest_q"] = quarter_yoy("eps_diluted")
+    g["operating_income_yoy_latest_q"] = quarter_yoy("operating_income")
+    g["net_income_yoy_latest_q"] = quarter_yoy("net_income")
+    g["revenue_ttm_yoy"] = growth(t["revenue"], tp.get("revenue"))
+    g["eps_ttm_yoy"] = growth(t["eps"], tp.get("eps"))
+    g["net_income_ttm_yoy"] = growth(t["net_income"], tp.get("net_income"))
+    g["fcf_ttm_yoy"] = growth(t["fcf"], tp.get("fcf"))
+    om_prior = safe_div(tp.get("operating_income"), tp.get("revenue"))
+    g["operating_margin_change_1y"] = (None if m["operating_margin"] is None or om_prior is None
+                                       else m["operating_margin"] - om_prior)
+    sh_hist = [s["shares_diluted"] for s in snaps]
+    g["share_count_change_1y"] = growth(diluted, sh_hist[-1]) if end not in fys else (
+        growth(sh_hist[-1], sh_hist[-2]) if len(sh_hist) >= 2 else None)
+    g["share_count_cagr_3y"] = cagr(sh_hist[-1], sh_hist[-4], 3) if len(sh_hist) >= 4 else None
+    out["growth"] = g
+
+    # ---- quality checks
+    q = {}
+    q["piotroski_f"], q["piotroski_tests"] = piotroski(last_fy, prev_fy)
+    q["beneish_m"] = beneish(last_fy, prev_fy)
+    dso = lambda s: safe_div(s["receivables"], s["revenue"])                               # noqa: E731
+    q["dso_change"] = (None if dso(last_fy) is None or dso(prev_fy) is None
+                       else (dso(last_fy) - dso(prev_fy)) * 365.0)
+    dio = lambda s: safe_div(s["inventory"], s["cogs"])                                    # noqa: E731
+    q["inventory_days_change"] = (None if dio(last_fy) is None or dio(prev_fy) is None
+                                  else (dio(last_fy) - dio(prev_fy)) * 365.0)
+    out["quality"] = q
+
+    # ---- market value based figures
+    bv = dict(b)
+    bv["debt"], bv["cash"] = h["debt"], h["cash"]
+    out["valuation"] = valuation_block(price, shares, t, bv, overlay)
+    if out["valuation"].get("market_cap") is not None:
+        z = dict(last_fy)
+        z["operating_income"] = t["ebit"] if t["ebit"] is not None else last_fy["ebit"]
+        z["revenue"] = t["revenue"] if t["revenue"] is not None else last_fy["revenue"]
+        for k in ("total_assets", "total_liabilities", "current_assets", "current_liabilities", "retained_earnings"):
+            z[k] = b[k] if b[k] is not None else last_fy[k]
+        q["altman_z"] = altman(z, out["valuation"]["market_cap"])
+    else:
+        q["altman_z"] = None
+
+    # ---- compact history for the page
+    out["annual"] = [{k: s.get(k) for k in ("fy_end", "revenue", "operating_income", "net_income",
+                                            "eps_diluted", "cfo", "fcf", "debt", "cash", "shares_diluted")}
+                     for s in snaps[-10:]]
+    out["coverage"] = {k: t[k] is not None for k in ("revenue", "ebit", "net_income", "cfo")}
+    out["coverage"].update({"debt": b["debt"] is not None, "cash": b["cash"] is not None,
+                            "equity": b["equity_all"] is not None, "shares": shares is not None})
+    return out
+
+
+def valuation_block(price, shares, t, b, overlay=None):
+    """Market-value ratios from a price, a share count, TTM figures and a balance sheet."""
+    overlay = overlay or {}
+    v = {"price": price, "market_cap": None}
+    mc = overlay.get("market_cap")
+    if mc is None and price is not None and shares is not None:
+        mc = price * shares
+    if mc is None:
+        return v
+    v["market_cap"] = mc
+    ev = mc + (b.get("debt") or 0.0) - (b.get("cash") or 0.0) + (b.get("minority") or 0.0) + (b.get("preferred") or 0.0)
+    v["enterprise_value"] = ev
+    pos = lambda x: x if x is not None and x > 0 else None                                 # noqa: E731
+    # market value over total profit (not price over EPS): stays right across share splits
+    v["pe_ttm"] = safe_div(mc, pos(t.get("net_income"))) or safe_div(price, pos(t.get("eps")))
+    v["earnings_yield"] = safe_div(t.get("net_income"), mc)
+    ffo = None if t.get("net_income") is None or t.get("da") is None else t["net_income"] + t["da"]
+    v["p_ffo"] = safe_div(mc, pos(ffo))
+    v["p_fcf"] = safe_div(mc, pos(t.get("fcf")))
+    v["fcf_yield"] = safe_div(t.get("fcf"), mc)
+    v["fcf_yield_ev"] = safe_div(t.get("fcf"), ev) if ev > 0 else None
+    v["ev_ebit"] = safe_div(ev, pos(t.get("ebit"))) if ev > 0 else None
+    v["ebit_yield_ev"] = safe_div(t.get("ebit"), ev) if ev > 0 else None
+    v["ev_ebitda"] = safe_div(ev, pos(t.get("ebitda"))) if ev > 0 else None
+    v["ev_sales"] = safe_div(ev, pos(t.get("revenue"))) if ev > 0 else None
+    v["p_sales"] = safe_div(mc, pos(t.get("revenue")))
+    v["p_book"] = safe_div(mc, pos(b.get("equity")))
+    tangible = None if b.get("equity") is None else b["equity"] - (b.get("goodwill") or 0.0) - (b.get("intangibles") or 0.0)
+    v["p_tangible_book"] = safe_div(mc, pos(tangible))
+    net_buyback = None if t.get("buybacks") is None else t["buybacks"] - (t.get("stock_issued") or 0.0)
+    v["buyback_yield"] = safe_div(net_buyback, mc)
+    v["dividend_yield"] = safe_div(t.get("dividends"), mc)
+    v["dividend_yield_after_30pct_tax"] = None if v["dividend_yield"] is None else v["dividend_yield"] * 0.7
+    v["shareholder_yield_net"] = plus(v["buyback_yield"], v["dividend_yield_after_30pct_tax"])
+    v["payout_to_fcf"] = safe_div(plus(t.get("dividends"), t.get("buybacks")), pos(t.get("fcf")))
+    return v
+
+
+# --------------------------------------------------------------------------
+# Valuation history (what the market paid for this company in the past)
+# --------------------------------------------------------------------------
+HIST_MULTIPLES = (("pe", "pe_ttm"), ("ev_ebit", "ev_ebit"), ("p_fcf", "p_fcf"), ("ev_sales", "ev_sales"),
+                  ("p_book", "p_book"), ("ev_ebitda", "ev_ebitda"), ("p_ffo", "p_ffo"), ("p_sales", "p_sales"))
+
+
+def valuation_history(facts, month_prices, splits=None, years=10, price_now=None):
+    """Month-end valuation multiples using only figures that were public at the time.
+
+    month_prices  list of (date, split-adjusted close), ascending
+    splits        list of (date, ratio), e.g. (2024-06-10, 10.0) for a 10-for-1 split
+    price_now     latest price; adds "now" (today's multiples on the same basis as the
+                  history) and "stats" (where today sits in the company's own history)
+    Returns {"series": {"pe": [(date, v)...], ...}, "now": {...}, "stats": {...}}
+    """
+    co = Company(facts)
+    splits = sorted((d if isinstance(d, dt.date) else to_date(str(d)[:10]), r) for d, r in (splits or []))
+    f_ni = co.flow("net_income")
+    known = {}                                       # period end -> date it became public
+    for (s, e) in f_ni.direct:
+        filed = f_ni.filed.get((s, e))
+        if filed and length(s, e) <= YEAR_HI:
+            d = to_date(filed)
+            if e not in known or d < known[e]:
+                known[e] = d
+    ends = sorted(known)
+    out = {"series": {name: [] for name, _ in HIST_MULTIPLES}, "now": {}, "stats": {}}
+    if not ends or not month_prices:
+        return out
+    cache = {}
+
+    def figures(end):
+        if end not in cache:
+            sh, basis = diluted_shares_filed(co, end)
+            factor = 1.0
+            basis_date = to_date(basis) if basis else end
+            for d, ratio in splits:                  # splits after the filing that states the count
+                if d > basis_date and ratio:
+                    factor *= ratio
+            cache[end] = (ttm_block(co, end), balance_block(co, end), None if sh is None else sh * factor)
+        return cache[end]
+
+    first = month_prices[-1][0] - dt.timedelta(days=int(365.25 * years))
+    for date, price in month_prices:
+        if price is None or date < first:
+            continue
+        usable = [e for e in ends if known[e] <= date and (date - e).days <= 270]
+        if not usable:
+            continue
+        t, b, sh = figures(usable[-1])
+        if sh is None or sh <= 0:
+            continue
+        v = valuation_block(price, sh, t, b)
+        for name, k in HIST_MULTIPLES:
+            if v.get(k) is not None and 0 < v[k] < 500:
+                out["series"][name].append((date.isoformat(), round(v[k], 3)))
+    if price_now is not None:
+        t, b, sh = figures(ends[-1])
+        if sh:
+            v = valuation_block(price_now, sh, t, b)
+            for name, k in HIST_MULTIPLES:
+                cur = v.get(k)
+                out["now"][name] = None if cur is None or cur <= 0 else round(cur, 3)
+                vals = sorted(x for _, x in out["series"][name])
+                if len(vals) < 12:
+                    continue
+                st = {"n": len(vals), "median": vals[len(vals) // 2], "p25": vals[len(vals) // 4],
+                      "p75": vals[(3 * len(vals)) // 4], "min": vals[0], "max": vals[-1]}
+                # a multiple that cannot be computed today (losses) counts as "most expensive"
+                st["pct"] = 1.0 if cur is None or cur <= 0 else round(sum(1 for x in vals if x <= cur) / float(len(vals)), 3)
+                out["stats"][name] = st
+    return out
+
+
+def percentile_rank(series, value):
+    """Share of past observations at or below `value` (0 = cheapest in the sample)."""
+    vals = [v for _, v in series if v is not None]
+    if value is None or len(vals) < 12:
+        return None
+    return sum(1 for v in vals if v <= value) / float(len(vals))

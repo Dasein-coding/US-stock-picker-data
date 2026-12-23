@@ -1,0 +1,6 @@
+{
+  "picks": {"max_per_day": 5, "max_per_sector": 2, "min_composite": 60, "min_timing": 50, "repeat_block_days": 30},
+  "weights": {"quality": 25, "valuation": 20, "temporary": 15, "events": 5, "timing": 20, "quant": 15},
+  "notify": {"github_issue": true},
+  "universe": {"add": [], "remove": []}
+}
