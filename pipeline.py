@@ -15,7 +15,7 @@ import normalize as N
 import scoring as S
 import technicals as T
 
-ENGINE_VERSION = "1.0"
+ENGINE_VERSION = "4.0"
 
 
 def month_ends(df):
@@ -63,16 +63,29 @@ def ttm_known(fund, keys=("net_income", "cfo", "revenue", "capex", "eps")):
     return sum(1 for k in keys if has(fund, k))
 
 
-def better(new, old, need=("net_income", "cfo", "revenue", "capex")):
-    """Is the result with the quote source's statements an improvement?  It must not lose a
-    figure this kind of company needs - the source sometimes has a new quarter only in part
-    (seen: EPS but no net income yet), and a complete older picture is worth more than a newer
-    one with holes - and it must reach a newer period or supply a needed figure that was missing."""
-    if any(old["ttm"].get(k) is not None and new["ttm"].get(k) is None for k in need):
-        return False
+def verdict(new, old, need=("net_income", "cfo", "revenue", "capex")):
+    """Is the result with the quote source's statements an improvement?  -> (yes/no, reason)
+
+    It must not lose a figure this kind of company needs - the source sometimes has a new
+    quarter only in part (seen: EPS but no net income yet), and a complete older picture is
+    worth more than a newer one with holes - and it must reach a newer period or supply a
+    needed figure that was missing."""
+    if "error" in new:
+        return False, "计算失败：%s" % new["error"]
+    lost = [k for k in need if old["ttm"].get(k) is not None and new["ttm"].get(k) is None]
+    if lost:
+        differs = [k for k, v in (new.get("supplement") or {}).items() if v == "differs"]
+        return False, "新一期缺少 %s%s" % ("、".join(lost), ("（口径不同未采用：%s）" % "、".join(differs)) if differs else "")
     if new["latest_period_end"] > old["latest_period_end"]:
-        return True
-    return any(has(new, k) and not has(old, k) for k in need)
+        return True, "新一期 %s" % new["latest_period_end"]
+    gained = [k for k in need if has(new, k) and not has(old, k)]
+    if gained:
+        return True, "补上 %s" % "、".join(gained)
+    return False, "没有更新的一期，也没有补上缺少的数字"
+
+
+def better(new, old, need=("net_income", "cfo", "revenue", "capex")):
+    return verdict(new, old, need)[0]
 
 
 def build(universe, facts_by_symbol, subs_by_symbol, frames, quotes, ests, today,
@@ -91,7 +104,8 @@ def build(universe, facts_by_symbol, subs_by_symbol, frames, quotes, ests, today
     """
     monthly, splits, statements = monthly or {}, splits or {}, statements or {}
     bench = frames.get("SPY")
-    recs, stats = [], {"no_facts": [], "no_prices": [], "supplemented": [], "crashed": []}
+    recs, stats = [], {"no_facts": [], "no_prices": [], "supplemented": [], "crashed": [],
+                       "not_supplemented": [], "capex_from_source": [], "repaired": []}
     for m in universe:
         sym, ysym = m["symbol"], m.get("yahoo") or m["symbol"].replace(".", "-")
         quote = quotes.get(ysym) or {}
@@ -113,7 +127,10 @@ def build(universe, facts_by_symbol, subs_by_symbol, frames, quotes, ests, today
                 rec["tech"] = {"error": "not enough price history"}
                 stats["no_prices"].append(sym)
             else:
-                last_results = rec["est"].get("last_earnings") or flags.get("last_results_date") or quote.get("last_earnings")
+                # the most recent of the dates the sources give (one of them may come from a cache)
+                dates = [d for d in (rec["est"].get("last_earnings"), flags.get("last_results_date"),
+                                     quote.get("last_earnings")) if d and str(d)[:10] <= today.isoformat()]
+                last_results = max(str(d)[:10] for d in dates) if dates else None
                 rec["tech"] = T.analyze(df, bench=bench, sector=frames.get(S.SECTOR_ETF.get(sector, "")),
                                         earnings_date=last_results)
             rec["price"] = rec["tech"].get("price")
@@ -131,29 +148,48 @@ def build(universe, facts_by_symbol, subs_by_symbol, frames, quotes, ests, today
                                  overlay=overlay, splits=splits.get(ysym))
                 raw = statements.get(ysym)
                 if raw and "error" not in fund:
-                    # statements of the quote source for what the SEC data lacks: quarters it
-                    # does not have yet, a report missing in between, capital spending stated
-                    # under a tag of the company's own.  Kept only when it adds something.
                     extra = N.statement_facts(raw, fund["latest_period_end"], F.period_boundaries(facts))
-                    if extra:
+                    # 1. capital spending as the quote source's cash flow statement has it, next
+                    #    to the filings' tags: companies show parts of it on lines of their own,
+                    #    so the larger of the two counts (Company.capex_pick)
+                    checks = {k: v for k, v in extra.items() if k in ("yc:capex", "yt:capex")}
+                    if checks:
+                        facts = dict(facts)
+                        facts.update(checks)
+                        fund = F.analyze(facts, price=rec["price"], shares_hint=quote.get("shares"), today=today,
+                                         overlay=overlay, splits=splits.get(ysym))
+                    # 2. the source's statements for what the SEC data lacks: quarters it does
+                    #    not have yet, a report missing in between.  Kept only when it adds something.
+                    if "error" not in fund and isinstance(raw.get("quarterly_income_stmt"), dict) \
+                            and any(k.startswith("yq:") for k in extra):
                         more = dict(facts)
                         more.update(extra)
                         fund2 = F.analyze(more, price=rec["price"], shares_hint=quote.get("shares"), today=today,
                                           overlay=overlay, splits=splits.get(ysym))
-                        if "error" not in fund2 and better(fund2, fund, needed(S.template_of(sector, m.get("sub")))):
+                        ok, why = verdict(fund2, fund, needed(rec["template"]))
+                        if ok:
                             fund, facts = fund2, more
                             stats["supplemented"].append(sym)
+                        else:
+                            stats["not_supplemented"].append("%s：%s" % (sym, why))
                 rec["fund"] = fund
+                if "error" not in fund:
+                    if fund.get("capex_how") in ("quote", "quote_higher"):
+                        stats["capex_from_source"].append(sym)
+                    if fund.get("period_repairs"):
+                        stats["repaired"].append(sym)
                 if "error" not in fund and df is not None and rec["price"]:
                     months = merge_monthly(monthly.get(ysym), df)
-                    rec["hist"] = F.valuation_history(facts, months, splits=splits.get(ysym), years=10, price_now=rec["price"])
+                    rec["hist"] = F.valuation_history(facts, months, splits=splits.get(ysym), years=10, price_now=rec["price"],
+                                                      anchors={"revenue": quote.get("total_revenue")})
         except Exception as exc:                    # one bad company must not stop the run
             stats["crashed"].append("%s: %s: %s" % (sym, type(exc).__name__, str(exc)[:160]))
             rec.setdefault("tech", {"error": "calculation failed"})
             rec.setdefault("fund", {"error": "calculation failed"})
         recs.append(rec)
-    log("records: %d | no SEC data %d | no prices %d | supplemented %d | crashed %d" % (
-        len(recs), len(stats["no_facts"]), len(stats["no_prices"]), len(stats["supplemented"]), len(stats["crashed"])))
+    log("records: %d | no SEC data %d | no prices %d | supplemented %d (not %d) | capex from the quote source %d | crashed %d" % (
+        len(recs), len(stats["no_facts"]), len(stats["no_prices"]), len(stats["supplemented"]),
+        len(stats["not_supplemented"]), len(stats["capex_from_source"]), len(stats["crashed"])))
     for c in stats["crashed"][:10]:
         log("  crashed: " + c)
     return recs, stats
@@ -357,6 +393,11 @@ def export(r, spark=None):
     fund = {"period": f.get("latest_period_end"), "age_days": f.get("data_age_days"),
             "source": f.get("latest_source"), "revenue_source": f.get("revenue_source"),
             "gap_filled": bool(f.get("gap_filled")), "capex_source": f.get("capex_source"), "shares": mm(f.get("shares"))}
+    if f.get("capex_how") == "quote_higher":
+        fund["capex_how"] = "quote_higher"
+    for k in ("ttm_as_of", "ttm_from_source", "period_repairs"):
+        if f.get(k):
+            fund[k] = f[k]
     for block in ("ttm", "profitability", "health", "growth", "quality"):
         fund[block] = pick_fields(f[block], FUND_KEYS[block])
     for k in MONEY_TTM:
@@ -422,6 +463,13 @@ def finish(recs, frames, cfg, today, picks_log=None, rf=None, vix=None, data_sta
     as_of = max(days.items(), key=lambda kv: (kv[1], kv[0]))[0] if days else today.isoformat()
     # a pick made on the same data date is being regenerated, not repeated
     recent = {s: d for s, d in recent.items() if d < as_of}
+    # a stock whose latest session could not be fetched is scored on an older close: it is
+    # shown as it is, but cannot be recommended today
+    stale = []
+    for r in recs:
+        r["price_stale"] = bool(r.get("price_date") and r["price_date"] < as_of)
+        if r["price_stale"]:
+            stale.append(r["symbol"])
     errors = []
     picks = S.score_universe(recs, cfg, today, rf=rf, recent_picks=recent, errors=errors)
     by_sym = {r["symbol"]: r for r in recs}
@@ -450,6 +498,16 @@ def finish(recs, frames, cfg, today, picks_log=None, rf=None, vix=None, data_sta
                    "review_line": ((p.get("plan") or {}).get("risk") or {}).get("review_line"),
                    "hard_stop": ((p.get("plan") or {}).get("risk") or {}).get("hard_stop"),
                    "fair_base": (p.get("fair") or {}).get("base")})
+        # does the stock still pass the screens on today's data?  (a recommendation is a
+        # view at one date; the reasons for it can fall away)
+        now = by_sym.get(p["symbol"])
+        if p["date"] < as_of and st.get("status") in ("open", "review", "time_review"):
+            if now is None:
+                st["events"].append({"date": as_of, "text": "已不在选股池中"})
+            elif now["stage"] in ("gate_fail", "not_cheap", "structural"):
+                st["now_stage"] = now["stage"]
+                st["events"].append({"date": as_of, "text": "按最新数据复核，已不满足入选条件：%s" % (
+                    str(now.get("stage_text") or S.STAGE_CN.get(now["stage"], now["stage"]))[:80])})
         tracking.append(st)
 
     stocks = []
@@ -483,7 +541,8 @@ def finish(recs, frames, cfg, today, picks_log=None, rf=None, vix=None, data_sta
         "picks": picks, "counts": counts, "universe": len(recs),
         "market": S.market_regime(spy_t, vix, rf, live),
         "config": cfg, "tracking": tracking, "stocks": stocks,
-        "data_status": dict(data_status or {}, scoring_errors=errors[:40], scoring_error_count=len(errors)),
+        "data_status": dict(data_status or {}, scoring_errors=errors[:40], scoring_error_count=len(errors),
+                            stale_prices=stale[:60], stale_price_count=len(stale)),
         "labels": {"stage": S.STAGE_CN, "template": S.TEMPLATE_CN, "setup": T.SETUP_NAMES},
     }
     log("stages: %s | picks: %s" % (counts, picks))

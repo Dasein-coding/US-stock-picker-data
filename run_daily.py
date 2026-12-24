@@ -31,10 +31,65 @@ import scoring as S
 import sources as SRC
 
 SLOW_QUOTE_KEYS = ("total_debt", "total_cash", "total_revenue", "beta", "sector_y", "industry_y", "target_mean",
-                   "analysts", "rating_mean", "short_pct", "fin_currency", "name")
-DEEP_EST_KEYS = ("surprises", "actions", "insider_buys", "insider_sales_count", "last_earnings")
-CACHE_DAYS = 7
+                   "analysts", "rating_mean", "short_pct", "fin_currency", "name", "eps_ttm", "eps_fwd", "shares")
+DEEP_EST_KEYS = ("surprises", "actions", "insider_buys", "insider_sales_count", "last_earnings", "next_earnings",
+                 "next_earnings_estimated")
+CACHE_DAYS = 7                 # quote details and estimates of an earlier run may stand in this long
+DEEP_DAYS = 10                 # event data (fetched for the front of the list only)
 LOG = []
+
+
+def est_days(key):
+    return DEEP_DAYS if key in DEEP_EST_KEYS else CACHE_DAYS
+
+
+def quote_days(key):
+    return CACHE_DAYS
+
+
+def cache_view(entry, today, days_of):
+    """The values of one cache entry that are still fresh.
+
+    An entry is {"_date": date of its newest values, "_old": {key: date of an older value},
+    key: value, ...}; a value counts as fresh for days_of(key) days."""
+    if not isinstance(entry, dict):
+        return {}
+    base, older = entry.get("_date"), entry.get("_old") or {}
+    out = {}
+    for k, v in entry.items():
+        if k.startswith("_"):
+            continue
+        try:
+            age = (today - dt.date.fromisoformat(str(older.get(k, base))[:10])).days
+        except Exception:
+            continue
+        if age <= days_of(k):
+            out[k] = v
+    return out
+
+
+def cache_merge(entry, new, today, days_of):
+    """Today's values written over the cached ones key by key -> the new entry ({} = nothing left).
+
+    A value that today's run did not get keeps its own date, so it still expires on time; a
+    partial answer of the source (some datasets only) therefore never wipes out what an
+    earlier run had."""
+    out, dates = {}, {}
+    if isinstance(entry, dict):
+        base, older = entry.get("_date"), entry.get("_old") or {}
+        for k, v in cache_view(entry, today, days_of).items():
+            out[k], dates[k] = v, str(older.get(k, base))[:10]
+    for k, v in (new or {}).items():
+        if not k.startswith("_") and v is not None:
+            out[k], dates[k] = v, today.isoformat()
+    if not out:
+        return {}
+    newest = max(dates.values())
+    out["_date"] = newest
+    behind = {k: d for k, d in dates.items() if d != newest}
+    if behind:
+        out["_old"] = behind
+    return out
 
 
 def log(msg):
@@ -116,8 +171,17 @@ class Live(object):
     def prices(self, symbols):
         return self.s.get_prices(symbols, log=log)
 
+    def recent_bars(self, symbols):
+        return self.s.get_recent_bars(symbols, log=log)
+
+    def market_state(self):
+        return self.s.market_state(log=log)
+
     def quotes(self, symbols):
-        return self.s.get_quotes(symbols, log)
+        return self.s.get_quotes(symbols, log=log)
+
+    def chart_quotes(self, symbols):
+        return self.s.get_chart_quotes(symbols, log=log)
 
     def ticker_data(self, symbols, sets, with_info, budget_s, label):
         return self.s.get_ticker_data(symbols, sets, with_info=with_info, budget_s=budget_s, log=log, label=label)
@@ -190,6 +254,15 @@ class Offline(object):
         got = {s: self.frames[s] for s in symbols if s in self.frames}
         return got, {"ok": True, "asked": len(symbols), "got": len(got)}
 
+    def recent_bars(self, symbols):
+        return {}, {"ok": True, "asked": len(symbols), "got": 0}
+
+    def market_state(self):
+        return {"open": False, "today": None, "session": None, "source": "offline"}
+
+    def chart_quotes(self, symbols):
+        return {}, {"ok": True, "asked": len(symbols), "got": 0}
+
     def quotes(self, symbols):
         out = {r["symbol"]: dict(r.get("fields") or {}, symbol=r["symbol"]) for r in self.rate if r.get("fields")}
         for s, d in self.samples.items():
@@ -239,14 +312,31 @@ def stale_filers(recs, subs_by):
 def incomplete(recs):
     """Symbols whose SEC data lacks something the quote source's statements may supply although
     the latest report is there: a trailing figure this kind of company needs cannot be put
-    together - a report in between is missing, the company does not tag a revenue total, or it
-    states its capital spending under a tag of its own."""
+    together (a report in between is missing, the company does not tag a revenue total, or it
+    states its capital spending under a tag of its own), or the newest quarter came without
+    its cash flow statement."""
     out = []
     for r in recs:
         f = r.get("fund") or {}
         if "error" in f or not f.get("ttm"):
             continue
-        if any(not PL.has(f, k) for k in PL.needed(r.get("template"))):
+        late = f.get("ttm_as_of") or {}
+        if any(not PL.has(f, k) for k in PL.needed(r.get("template"))) or late.get("cfo") or late.get("capex"):
+            out.append(r["yahoo"])
+    return out
+
+
+def capex_checks(recs):
+    """Symbols whose capital spending is to be checked against the quote source's cash flow
+    statement: every ordinary company that passes the quality gate (free cash flow is part of
+    that gate and of the valuation), and those with an "other assets" tag for their spending or
+    next to it - there is then often a line the standard tags do not cover."""
+    out = []
+    for r in recs:
+        f = r.get("fund") or {}
+        if "error" in f or r.get("template") != "general" or r.get("stage") == "unsupported":
+            continue
+        if (r.get("gate") or {}).get("pass") or "Other" in str(f.get("capex_tag") or "") or f.get("capex_second_line"):
             out.append(r["yahoo"])
     return out
 
@@ -258,16 +348,36 @@ def priority(recs):
     return [r["yahoo"] for r in live]
 
 
+def last_bar(frame):
+    return None if frame is None or len(frame) == 0 else str(frame["date"].iloc[-1])[:10]
+
+
+def lagging(frames, symbols, expected=None):
+    """(symbols whose daily history ends before the session the others end on, that session).
+    expected: a session date known from elsewhere (the benchmark's chart data)."""
+    days = {}
+    for sym in symbols:
+        d = last_bar(frames.get(sym))
+        if d:
+            days[d] = days.get(d, 0) + 1
+    if not days:
+        return [], expected
+    target = max(days.items(), key=lambda kv: (kv[1], kv[0]))[0]
+    if expected and expected > target:
+        target = expected
+    return [sym for sym in symbols if (last_bar(frames.get(sym)) or "") < target and frames.get(sym) is not None], target
+
+
 def run(provider, out_dir, today, config, notice=None):
     cfg = merge_config(S.DEFAULT_CONFIG, config)
     status = {"started_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M"), "today": today.isoformat()}
     t_run = time.time()
+    notices = [notice] if notice else []
 
     universe, status["universe"] = provider.universe(cfg.get("universe"))
     (facts_by, subs_by), status["edgar"] = provider.edgar(universe, today)
     symbols = [m["yahoo"] for m in universe]
     full, status["prices"] = provider.prices(symbols + S_BENCH)
-    raw_quotes, status["quotes"] = provider.quotes(symbols)
     # without the two core sources the result would be empty or misleading: keep the
     # previous day's files instead (the failed run shows up in the Actions list)
     if len(full) < 0.7 * len(symbols):
@@ -276,51 +386,79 @@ def run(provider, out_dir, today, config, notice=None):
         raise RuntimeError("SEC 财务数据不完整（%d/%d），本次不更新结果：%s" % (
             len(facts_by), len(symbols), status["edgar"].get("error") or status["edgar"].get("stopped_early") or ""))
 
-    batch = {s: N.normalise_quote(q, today) for s, q in raw_quotes.items()}
+    def safely(what, call, *args):
+        """A data request that may fail as a whole without stopping the run."""
+        try:
+            return call(*args)
+        except Exception as exc:
+            log("%s failed: %s: %s" % (what, type(exc).__name__, str(exc)[:200]))
+            return {}, {"ok": False, "asked": len(args[0]) if args else 0, "got": 0,
+                        "error": "%s: %s" % (type(exc).__name__, str(exc)[:160])}
+
+    # ---- the latest sessions.  The long download can end one session early; a second request
+    # by dates, the quotes and (last) the chart data of single symbols each fill what is missing.
+    try:
+        market = provider.market_state() or {}
+    except Exception as exc:
+        market = {"open": False, "error": "%s: %s" % (type(exc).__name__, str(exc)[:120])}
+    status["market"] = market
+    recent, status["recent_bars"] = safely("recent bars", provider.recent_bars, symbols + S_BENCH)
+    added = 0
+    for sym in list(full):
+        full[sym], n = SRC.merge_bars(full[sym], recent.get(sym))
+        added += bool(n)
+    # while the market is open today's bar is still moving: it is left out everywhere, and
+    # the result is that of the last completed session
+    live_day = market.get("today") if market.get("open") else None
+    cut = 0
+    if live_day:
+        for sym in list(full):
+            full[sym], n = SRC.drop_from(full[sym], live_day)
+            cut += bool(n)
+    raw_quotes, status["quotes"] = safely("batch quotes", provider.quotes, symbols)
+
+    def tidy(quote):
+        if live_day and SRC.strip_live(quote, live_day):
+            tidy.cut += 1
+        return quote
+    tidy.cut = 0
+
+    batch = {sym: tidy(N.normalise_quote(q, today)) for sym, q in raw_quotes.items()}
     frames, monthly, splits, patched = {}, {}, {}, 0
-    for s, f in full.items():
-        f, did = provider.patch_last_bar(f, batch.get(s) or {})
+    for sym, f in full.items():
+        f, did = provider.patch_last_bar(f, batch.get(sym) or {})
         patched += did
-        splits[s] = provider.splits_of(f)
-        monthly[s] = PL.month_ends(f)
-        frames[s] = f.iloc[-520:].reset_index(drop=True)
-    status["prices"]["patched_from_quote"] = patched
-    log("frames: %d (latest session added from the quote for %d)" % (len(frames), patched))
+        splits[sym] = provider.splits_of(f)
+        monthly[sym] = PL.month_ends(f)
+        frames[sym] = f.iloc[-520:].reset_index(drop=True)
+    expected = market.get("session") if market.get("source") == "chart" and not live_day else None
+    log("frames: %d | latest session added by the second request for %d, from the quote for %d%s" % (
+        len(frames), added, patched, " | market open: today's bar left out for %d" % cut if live_day else ""))
 
     cache = read_json(os.path.join(out_dir, "data", "est_cache.json.gz"), {})
     c_quotes, c_ests = cache.get("quotes") or {}, cache.get("ests") or {}
 
-    def fresh(entry):
-        try:
-            return (today - dt.date.fromisoformat(entry.get("_date"))).days <= CACHE_DAYS
-        except Exception:
-            return False
-
     def quotes_now(info_today):
         out = {}
-        for s in symbols:
-            q = {}
-            old = c_quotes.get(s)
-            if old and fresh(old):
-                q.update({k: old[k] for k in SLOW_QUOTE_KEYS if k in old})
-            if s in info_today:
-                q.update({k: v for k, v in info_today[s].items() if k in SLOW_QUOTE_KEYS or k not in q})
-            q.update(batch.get(s) or {})
+        for sym in symbols:
+            q = {k: v for k, v in cache_view(c_quotes.get(sym), today, quote_days).items() if k in SLOW_QUOTE_KEYS}
+            if sym in info_today:
+                q.update({k: v for k, v in info_today[sym].items() if k in SLOW_QUOTE_KEYS or k not in q})
+            q.update(batch.get(sym) or {})
             if q:
-                out[s] = q
+                out[sym] = q
         return out
 
     def ests_now(est_today):
         out = {}
-        for s in symbols:
-            old = c_ests.get(s) if fresh(c_ests.get(s) or {}) else None
-            new = est_today.get(s)
-            if new and old:
-                for k in DEEP_EST_KEYS:
-                    if k not in new and k in old:
-                        new[k] = old[k]
-            if new or old:
-                out[s] = new or old
+        for sym in symbols:
+            e = cache_view(c_ests.get(sym), today, est_days)
+            e.update(est_today.get(sym) or {})
+            if e.get("next_earnings") and str(e["next_earnings"]) < today.isoformat():
+                e.pop("next_earnings", None)
+                e.pop("next_earnings_estimated", None)
+            if e:
+                out[sym] = e
         return out
 
     # ---- pass 1: everything that needs no per-ticker calls; decides whom to look at first
@@ -330,26 +468,23 @@ def run(provider, out_dir, today, config, notice=None):
     S.score_universe(recs, cfg, today, rf=risk_free(frames, cfg))
     order = priority(recs)
     stale = stale_filers(recs, subs_by)
-    holes = [s for s in incomplete(recs) if s not in stale]
-    log("pass 1 done: %d scored, %d with a newer report than the SEC data, %d with something missing in it" % (
+    holes = [x for x in incomplete(recs) if x not in stale]
+    log("pass 1 done: %d scored | %d with a newer report than the SEC data | %d with something missing in it" % (
         len(order), len(stale), len(holes)))
     stale = stale + holes
 
     # ---- per-ticker data
     budget = cfg.get("budgets") or {}
-    def safely(label, *args):
-        try:
-            return provider.ticker_data(*args, label)
-        except Exception as exc:                    # e.g. the quote library is missing or changed
-            log("%s failed: %s: %s" % (label, type(exc).__name__, str(exc)[:200]))
-            return {}, {"ok": False, "asked": len(args[0]), "got": 0, "error": "%s: %s" % (type(exc).__name__, str(exc)[:160])}
+
+    def tickers(label, *args):
+        return safely(label, provider.ticker_data, *args, label)
 
     # statements first: they decide whether such a company passes the quality gate at all, and
     # the order in which the remaining per-ticker data is fetched follows from that
     statements = {}
     if stale:
-        statements, status["statements"] = safely("statements", stale[:150], SRC.STATEMENT_SETS, False,
-                                                  budget.get("statements_s", 300))
+        statements, status["statements"] = tickers("statements", stale[:150], SRC.STATEMENT_SETS, False,
+                                                   budget.get("statements_s", 300))
     if statements:
         try:
             recs, _ = PL.build(universe, facts_by, subs_by, frames, quotes, ests_now({}), today,
@@ -359,7 +494,7 @@ def run(provider, out_dir, today, config, notice=None):
         except Exception as exc:                    # keep the order of pass 1
             log("re-ranking with statements failed: %s: %s" % (type(exc).__name__, str(exc)[:200]))
 
-    basic, status["estimates"] = safely("estimates", order, SRC.BASIC_SETS, True, budget.get("estimates_s", 480))
+    basic, status["estimates"] = tickers("estimates", order, SRC.BASIC_SETS, True, budget.get("estimates_s", 540))
     parse_errors = []
 
     def parsed(fn, sym, doc):
@@ -369,27 +504,70 @@ def run(provider, out_dir, today, config, notice=None):
             parse_errors.append("%s: %s: %s" % (sym, type(exc).__name__, str(exc)[:120]))
             return {}
 
-    info_today = {s: parsed(N.normalise_quote, s, d.get("info") or {}) for s, d in basic.items() if d.get("info")}
-    info_today = {s: q for s, q in info_today.items() if q}
-    # where the batch quote is missing, the per-ticker quote supplies the latest session
-    late = 0
-    for s, q in info_today.items():
-        if s not in batch and s in frames:
-            frames[s], did = provider.patch_last_bar(frames[s], q)
-            late += did
-    if late:
-        status["prices"]["patched_from_quote"] = patched + late
-        log("latest session added from per-ticker quotes for %d more symbols" % late)
+    info_today = {sym: tidy(parsed(N.normalise_quote, sym, d.get("info") or {})) for sym, d in basic.items() if d.get("info")}
+    info_today = {sym: q for sym, q in info_today.items() if q}
+
+    # ---- the latest session for symbols that still lack it: per-ticker quotes, the batch
+    # quotes once more (the refusal that stopped them earlier has usually passed by now),
+    # then the chart data of each remaining symbol
+    def patch_from(source):
+        n = 0
+        for sym, q in source.items():
+            if sym in frames and q:
+                frames[sym], did = provider.patch_last_bar(frames[sym], q)
+                n += did
+        return n
+
+    late = patch_from({sym: q for sym, q in info_today.items() if sym not in batch})
+    behind, target = lagging(frames, symbols, expected)
+    again = 0
+    if behind and len(batch) < 0.9 * len(symbols):
+        more, status["quotes_retry"] = safely("batch quotes (second attempt)", provider.quotes,
+                                              [x for x in symbols if x not in batch])
+        for sym, q in more.items():
+            batch[sym] = tidy(N.normalise_quote(q, today))
+        again = patch_from({sym: batch[sym] for sym in more if sym in batch})
+        behind, target = lagging(frames, symbols, expected)
+    charted = 0
+    if behind:
+        rank = {sym: i for i, sym in enumerate(order)}        # the stocks that matter most first
+        behind.sort(key=lambda sym: rank.get(sym, len(rank)))
+        chart, status["chart_quotes"] = safely("chart quotes", provider.chart_quotes, behind)
+        charted = patch_from({sym: tidy(dict(q)) for sym, q in chart.items()})
+        behind, target = lagging(frames, symbols, expected)
+    status["prices"].update({"patched_from_quote": patched + late + again + charted, "added_by_second_request": added,
+                             "live_bars_left_out": cut, "behind": behind[:40], "behind_count": len(behind),
+                             "session": target})
+    if late or again or charted:
+        log("latest session added later: %d from per-ticker quotes, %d from the second batch, %d from chart data" % (
+            late, again, charted))
+    if behind:
+        log("still without the session of %s: %d symbols, e.g. %s" % (target, len(behind), ", ".join(behind[:8])))
+    if len(behind) > 0.5 * len(symbols):
+        notices.append("最新一个交易日（%s）的行情没有取到，结果按此前一个交易日的收盘计算" % target)
+    elif not live_day and market.get("source") != "chart" and target and (market.get("last_close_day") or "") > target:
+        notices.append("行情只到 %s，%s 的日线没有取到（该日若休市则属正常）" % (target, market["last_close_day"]))
+
+    # ---- capital spending of every company that can still be recommended, against the quote
+    # source's cash flow statement (after the estimates: those matter more if requests run out)
+    wanted = set(capex_checks(recs)) - set(statements)
+    checks = [x for x in order if x in wanted][:int(budget.get("capex_checks", 320))]
+    if checks:
+        cash, status["cash_flow_checks"] = tickers("cash flow statements", checks, SRC.CASHFLOW_SETS, False,
+                                                   budget.get("capex_checks_s", 300))
+        for sym, doc in cash.items():
+            statements.setdefault(sym, doc)
+
     deep_n = int(budget.get("deep_symbols", 90))
     quotes = quotes_now(info_today)
-    est_today = {s: parsed(N.normalise_estimates, s, d) for s, d in basic.items()}
+    est_today = {sym: parsed(N.normalise_estimates, sym, d) for sym, d in basic.items()}
     top = order[:deep_n]
-    deep, status["events"] = safely("events", top, SRC.DEEP_SETS, False, budget.get("events_s", 240))
-    for s, d in deep.items():
-        merged = dict(basic.get(s) or {})
+    deep, status["events"] = tickers("events", top, SRC.DEEP_SETS, False, budget.get("events_s", 240))
+    for sym, d in deep.items():
+        merged = dict(basic.get(sym) or {})
         merged.update(d)
-        est_today[s] = parsed(N.normalise_estimates, s, merged)
-    est_today = {s: e for s, e in est_today.items() if e}
+        est_today[sym] = parsed(N.normalise_estimates, sym, merged)
+    est_today = {sym: e for sym, e in est_today.items() if e}
     if parse_errors:
         status["parse_errors"] = parse_errors[:30]
         log("could not parse quote data for %d tickers, e.g. %s" % (len(parse_errors), parse_errors[0]))
@@ -401,18 +579,26 @@ def run(provider, out_dir, today, config, notice=None):
     picks_path = os.path.join(out_dir, "data", "picks_log.json")
     picks_log = read_json(picks_path, [])
     vix = last_close(frames, "^VIX")
-    status["build"] = {k: v[:30] for k, v in build_stats.items()}
+    status["build"] = {k: v[:60] for k, v in build_stats.items()}
+    with_est = sum(1 for e in ests.values() if e.get("trend"))
     status["coverage"] = {"quotes": len(quotes), "estimates_today": len(est_today), "estimates_used": len(ests),
-                          "with_deep_data": len(deep), "stale_filers": len(stale), "supplemented": len(build_stats["supplemented"])}
+                          "with_consensus": with_est, "with_deep_data": len(deep), "stale_filers": len(stale),
+                          "supplemented": len(build_stats["supplemented"]),
+                          "capex_from_source": len(build_stats["capex_from_source"])}
     status["finished_utc"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M")
     status["seconds"] = round(time.time() - t_run)
     doc, picks_log = PL.finish(recs, frames, cfg, today, picks_log=picks_log, rf=risk_free(frames, cfg), vix=vix,
                                data_status=status, log=log)
 
     # ---- write everything
-    if notice:
-        doc["notice"] = notice
     as_of = doc["as_of"]
+    if live_day and (cut or tidy.cut):
+        notices.append("本次运行时美股仍在交易，盘中价格未采用：结果按上一交易日（%s）收盘计算" % as_of)
+    n_stale = doc["data_status"].get("stale_price_count") or 0
+    if n_stale > 0.05 * len(symbols):
+        notices.append("有 %d 只股票没有取到 %s 的行情，这些股票今日不参与推荐" % (n_stale, as_of))
+    if notices:
+        doc["notice"] = "；".join(notices)
     prev = read_json(os.path.join(out_dir, "data", "status.json"), {})
     new_day = prev.get("as_of") != as_of
     # a second run for the same data date that ends with other picks (after a change to the
@@ -422,20 +608,26 @@ def run(provider, out_dir, today, config, notice=None):
     size = write_page_data(os.path.join(out_dir, "docs", "data.json"), no_nan(doc))
     write_json(picks_path, no_nan(picks_log), indent=1)
     hist = {"as_of": as_of, "picks": doc["picks"],
-            "stocks": {s["symbol"]: [s["stage"], s["scores"].get("composite"), s["scores"].get("quality"),
-                                     s["scores"].get("valuation"), s["scores"].get("temporary"),
-                                     s["scores"].get("timing"), s["scores"].get("quant"), s.get("price")]
-                       for s in doc["stocks"]}}
+            "stocks": {x["symbol"]: [x["stage"], x["scores"].get("composite"), x["scores"].get("quality"),
+                                     x["scores"].get("valuation"), x["scores"].get("temporary"),
+                                     x["scores"].get("timing"), x["scores"].get("quant"), x.get("price")]
+                       for x in doc["stocks"]}}
     write_json(os.path.join(out_dir, "data", "history", as_of + ".json"), no_nan(hist))
-    for s, q in info_today.items():
-        c_quotes[s] = dict({k: q[k] for k in SLOW_QUOTE_KEYS if k in q}, _date=today.isoformat())
-    for s, e in est_today.items():
-        c_ests[s] = dict(e, _date=today.isoformat())
-    write_json(os.path.join(out_dir, "data", "est_cache.json.gz"),
-               no_nan({"quotes": {s: q for s, q in c_quotes.items() if fresh(q)},
-                       "ests": {s: e for s, e in c_ests.items() if fresh(e)}}))
+    # the cache: today's values over the earlier ones key by key (see cache_merge)
+    new_quotes, new_ests = {}, {}
+    for sym in symbols:
+        got = dict(info_today.get(sym) or {})
+        got.update(batch.get(sym) or {})
+        entry = cache_merge(c_quotes.get(sym), {k: got[k] for k in SLOW_QUOTE_KEYS if k in got}, today, quote_days)
+        if entry:
+            new_quotes[sym] = entry
+        entry = cache_merge(c_ests.get(sym), est_today.get(sym), today, est_days)
+        if entry:
+            new_ests[sym] = entry
+    write_json(os.path.join(out_dir, "data", "est_cache.json.gz"), no_nan({"quotes": new_quotes, "ests": new_ests}))
     status["as_of"] = as_of
     status["document_mb"] = round(size / 1e6, 2)
+    status["stale_price_count"] = n_stale
     write_json(os.path.join(out_dir, "data", "status.json"), no_nan(status), indent=1)
     notify = os.path.join(out_dir, "data", "notify.md")
     if os.path.exists(notify):
@@ -493,6 +685,8 @@ def notify_text(doc, replaced=None):
         zone = first.get("zone") or ["—", "—"]
         lines.append("%d. **%s** %s｜现价 %s｜综合分 %s｜首档 %s%%，区间 %s–%s" % (
             i, sym, s["name"], s["price"], s["scores"].get("composite"), first.get("pct", "—"), zone[0], zone[1]))
+    if doc.get("notice"):
+        lines += ["", "注意：" + str(doc["notice"])]
     lines += ["", "完整分析和建仓计划见网页" + (("：" + page_url()) if page_url() else "。"), "",
               "以上为模型按公开数据计算的结果，仅作决策参考，下单前请自行核实。"]
     return "\n".join(lines) + "\n"
@@ -505,14 +699,21 @@ def summary_text(doc, status):
     for k, v in doc["counts"].items():
         lines.append("| %s | %d |" % (S.STAGE_CN.get(k, k), v))
     lines += ["", "| 数据 | 结果 |", "|---|---|"]
-    for key, label in (("universe", "成分股"), ("edgar", "SEC 财务数据"), ("prices", "行情"), ("quotes", "批量报价"),
-                       ("estimates", "分析师预期"), ("events", "事件数据"), ("statements", "季报补充")):
+    for key, label in (("universe", "成分股"), ("edgar", "SEC 财务数据"), ("prices", "行情"), ("recent_bars", "最近几日行情"),
+                       ("quotes", "批量报价"), ("quotes_retry", "批量报价（再试）"), ("chart_quotes", "单只行情（备用）"),
+                       ("estimates", "分析师预期"), ("events", "事件数据"), ("statements", "季报补充"),
+                       ("cash_flow_checks", "资本开支核对")):
         st = status.get(key)
         if not st:
             continue
         got = st.get("got", st.get("facts", st.get("total", "")))
         asked = st.get("asked", st.get("companies", ""))
         lines.append("| %s | %s %s%s |" % (label, "✅" if st.get("ok") else "⚠️", got, ("/%s" % asked) if asked != "" else ""))
+    market = status.get("market") or {}
+    lines += ["", "运行时美股%s；数据日期 %s；未取到该日行情的股票 %s 只。" % (
+        "仍在交易（未采用盘中价格）" if market.get("open") else "已收盘", doc["as_of"], status.get("stale_price_count", 0))]
+    if doc.get("notice"):
+        lines += ["", "注意：" + str(doc["notice"])]
     return "\n".join(lines) + "\n"
 
 

@@ -60,10 +60,22 @@ FLOW = {
     "cfo": ["NetCashProvidedByUsedInOperatingActivities",
             "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
             "ifrs-full:CashFlowsFromUsedInOperatingActivities"],
+    # capital spending on plant and equipment: the first of these tags a company uses, period
+    # by period (alternative names for the main line of the cash flow statement).  The two
+    # "other ..." tags come last: where a company also has a named line (oil and gas property,
+    # say), that one is its capital spending and the "other" line a small addition to it.
     "capex": ["PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets",
-              "PaymentsToAcquireOtherPropertyPlantAndEquipment", "PaymentsForCapitalImprovements",
-              "PaymentsToAcquireOilAndGasPropertyAndEquipment",
-              "ifrs-full:PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities"],
+              "PaymentsForCapitalImprovements", "PaymentsToAcquireOilAndGasPropertyAndEquipment",
+              "PaymentsToExploreAndDevelopOilAndGasProperties", "PaymentsToAcquireMachineryAndEquipment",
+              "ifrs-full:PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities",
+              "PaymentsToAcquireOtherPropertyPlantAndEquipment", "PaymentsToAcquireOtherProductiveAssets"],
+    # spending that companies show on lines of their own next to it and that is just as much a
+    # cost of staying in business: software written or bought for own use, other intangibles
+    # (licences, spectrum).  Added to the line above (see Company.capex_extras).
+    "capex_software": ["PaymentsForSoftware"],
+    "capex_software_dev": ["PaymentsToDevelopSoftware"],
+    "capex_software_buy": ["PaymentsToAcquireSoftware"],
+    "capex_intangibles": ["PaymentsToAcquireIntangibleAssets"],
     "buybacks": ["PaymentsForRepurchaseOfCommonStock", "PaymentsForRepurchaseOfEquity"],
     "dividends": ["PaymentsOfDividends", "PaymentsOfDividendsCommonStock", "PaymentsOfOrdinaryDividends",
                   "Dividends", "DividendsCommonStockCash", "DividendsCommonStock"],
@@ -166,6 +178,18 @@ def engine_tags():
 
 # lines taken from the quote source even where the filings never state them (see supplement_ok)
 SUPPLEMENT_ALONE = ("capex", "revenue", "net_income", "cfo", "eps_diluted", "shares_diluted")
+# revenue tags that by their meaning are a company's total (the others can be one part of it)
+REVENUE_TOTALS = ("Revenues", "SalesRevenueNet", "RevenuesNetOfInterestExpense",
+                  "RegulatedAndUnregulatedOperatingRevenue", "RealEstateRevenueNet", "ifrs-full:Revenue")
+# flows that only ever add up within a year (never negative): for these a year-to-date figure
+# can be checked against the periods it contains
+POSITIVE = ("revenue", "cogs", "rnd", "sga", "da", "interest_expense", "sbc", "capex", "capex_software",
+            "capex_software_dev", "capex_software_buy", "capex_intangibles", "buybacks", "dividends",
+            "total_costs")
+# cash flow statement lines: when the newest quarter's cash flow statement is not available
+# yet, their trailing year is taken as of the quarter before (and reported as such)
+CARRIED = ("cfo", "capex", "sbc", "da", "buybacks", "dividends", "stock_issued")
+CARRY_DAYS = 200
 
 DAY = dt.timedelta(days=1)
 YEAR_LO, YEAR_HI = 350, 381          # days in a "full year" period (52 or 53 weeks, leap years)
@@ -339,13 +363,18 @@ class Flow(object):
 class Company(object):
     """All periods of one company."""
 
-    def __init__(self, facts, currency=None, splits=None):
+    def __init__(self, facts, currency=None, splits=None, anchors=None):
         """splits: [(date, ratio)] stock splits, e.g. (2024-06-10, 10.0).  Per-share figures and
         share counts are then restated to today's share basis: a figure counts as stated on
-        the basis of the day it was last filed, so every later split is applied to it."""
+        the basis of the day it was last filed, so every later split is applied to it.
+
+        anchors: current figures of the quote source, used only to choose between tags that a
+        company uses side by side: {"revenue": trailing revenue}."""
         self.facts = facts or {}
         self.currency = currency or self.detect_currency()
         self.cache = {}
+        self.anchors = {k: v for k, v in (anchors or {}).items() if v}
+        self.repairs = {}                            # line item -> periods a filing states wrongly, put right
         self.supplement = {}                         # line item -> "same" | "close" | "unchecked" | "differs"
         self.unsupplemented = {}                     # line item -> its periods from the filings alone
         self.units_fixed = {}                        # shares / EPS / net income -> periods put right
@@ -397,14 +426,219 @@ class Company(object):
         return SHARE_FLOW[name], "shares", False
 
     def sec_periods(self, name):
-        """{(start, end): (value, first filed, tag, last filed, form)} from the filings' own tags."""
+        """{(start, end): (value, first filed, tag, last filed, form)} from the filings' own tags,
+        with periods that a filing states wrongly put right (see repair)."""
         if ("sec", name) not in self.cache:
             tags, kind, _ = self.item(name)
+            if name == "revenue":
+                tags = self.revenue_tags(tags, kind)
             direct = {}
             for tag in tags:
                 self.take_rows(direct, tag, kind)
+            if name == "revenue":
+                self.whole_revenue(direct, tags, kind)
+            if kind != "shares":
+                self.repair(name, direct)
+            if name == "capex":                      # plus software and other intangibles
+                for k, extra in self.capex_extras(direct).items():
+                    direct[k] = (direct[k][0] + extra,) + tuple(direct[k][1:])
             self.cache[("sec", name)] = direct
         return self.cache[("sec", name)]
+
+    def revenue_tags(self, tags, kind):
+        """The revenue tags in the order to read them for this company.
+
+        Many companies use two revenue tags side by side - one is the total, the other a part
+        of it (revenue from contracts, without lease or other income) or a stray figure from
+        a note - and "the first tag that has the period wins" then mixes the two.  So the
+        company's main tag is read first: one with periods throughout the last six years (at
+        least 70% as many as the best-covered tag; the first such tag in the standard order).
+        The other tags only supply periods the main tag lacks (older years under an earlier
+        tag).
+
+        Where the quote source's trailing revenue is known it settles doubtful cases: the
+        trailing year is worked out with each tag in recent use read first (and in the plain
+        standard order), and an order that comes clearly closer to that figure (by more than
+        half a percentage point, and within 10% of it) replaces the default."""
+        rows = {t: [r for r in self.rows(t, kind) if r[0] is not None and r[2] is not None] for t in tags}
+        latest = max((r[1] for rs in rows.values() for r in rs), default=None)
+        if latest is None:
+            return tags
+        since = (to_date(latest) - dt.timedelta(days=6 * 366)).isoformat()
+        count = {t: sum(1 for r in rs if r[1] >= since) for t, rs in rows.items()}
+        best = max(count.values())
+        mains = [t for t in tags if count[t] and count[t] >= 0.7 * best]
+        if not mains:
+            return tags
+        orders = [[t] + [x for x in tags if x != t] for t in mains]
+        if list(tags) not in orders:
+            orders.append(list(tags))
+        choice = orders[0]
+        anchor = self.anchors.get("revenue")
+        if anchor:                                   # a tag in use for a few years only may be the total
+            orders += [o for o in ([t] + [x for x in tags if x != t] for t in tags if count[t]) if o not in orders]
+        if anchor and len(orders) > 1:
+            def miss(order):
+                own = {}
+                for t in order:
+                    self.take_rows(own, t, kind)
+                self.repair(None, own)
+                f = Flow(own, True)
+                e = f.latest_end()
+                v = None if e is None else f.ttm(e)
+                return abs(v / float(anchor) - 1.0) if v else float("inf")
+            errs = [miss(o) for o in orders]
+            i = min(range(len(orders)), key=lambda j: errs[j])
+            if errs[i] <= 0.10 and errs[0] > errs[i] + 0.005:
+                choice = orders[i]
+            self.cache["revenue_confirmed"] = errs[orders.index(choice)] <= 0.10
+        self.cache["revenue_tag"] = choice[0]
+        return choice
+
+    def whole_revenue(self, direct, tags, kind):
+        """Where the main revenue tag holds only a part.  The tag a company uses for its total
+        today sometimes stood for one component in earlier years (service revenue next to
+        rental income, say), while a tag that means "total revenue" carried the total then.
+        A period takes the figure of such a tag when that is more than 2.2 times the main
+        tag's figure and also closer to the company's recent level of revenue (the median of
+        its last five full years, scaled to the length of the period).  The second
+        condition keeps out totals stated before excise taxes, and after a spin-off - where
+        the two differ by less - the main tag's restated figure, comparable with later years,
+        stays.  Periods of the last three years are left alone when the quote source's revenue
+        has confirmed the main tag."""
+        main = tags[0]
+        latest = max((k[1] for k in direct), default=None)
+        if latest is None or main in REVENUE_TOTALS:
+            return
+        yearly = sorted((k[1], v[0]) for k, v in direct.items() if YEAR_LO <= length(*k) <= YEAR_HI and v[0] > 0)
+        level = median([v for _, v in yearly[-5:]])
+        if not level:
+            return
+        keep_from = latest - dt.timedelta(days=3 * 366) if self.cache.get("revenue_confirmed") else None
+        for tag in tags[1:]:
+            if tag not in REVENUE_TOTALS:
+                continue
+            other = {}
+            self.take_rows(other, tag, kind)
+            for k, row in other.items():
+                have = direct.get(k)
+                if have is None or have[2] != main or (keep_from is not None and k[1] > keep_from):
+                    continue
+                if not (row[0] > 0 and have[0] > 0 and row[0] > 2.2 * have[0]):
+                    continue
+                usual = level * length(*k) / 365.0
+                if abs(math.log(row[0] / usual)) < abs(math.log(have[0] / usual)):
+                    direct[k] = row
+
+    def repair(self, name, direct):
+        """Put right the periods that filings state wrongly (each seen on real filings):
+
+          * the fourth quarter given as a copy of the full-year figure (the same value under
+            the quarter's dates as under the year's), or as an amount that cannot be one
+            quarter (over 60% of the year while the first nine months already hold more than
+            half of it): the stated quarter is dropped; the quarter then follows from the year
+            minus the nine months
+          * the full-year figure given only under the fourth quarter's dates (there is no
+            figure for the year, and the "quarter" exceeds the nine months before it): moved
+            to the dates of the year
+          * a full-year figure that a later quarterly report replaced with one that is smaller
+            than a year-to-date figure of the same year: dropped
+
+        The last two can only be recognised on lines that add up within a year (POSITIVE);
+        for the other lines the verdict on revenue is followed where it is the same filing."""
+        if not direct:
+            return
+        trial = name is None                         # a trial order of the revenue tags
+        name = "revenue" if trial else name
+        positive = name in POSITIVE
+        lead = {} if name == "revenue" else self.revenue_fixes()
+        done = {"duplicate": 0, "moved": 0, "dropped": 0}
+        moved, dropped = {}, {}
+        by_end = {}
+        for (s, e) in direct:
+            by_end.setdefault(e, []).append(s)
+        for e in sorted(by_end):
+            years = [a for a in by_end[e] if YEAR_LO <= length(a, e) <= YEAR_HI]
+            quarters = [q for q in by_end[e] if QTR_LO <= length(q, e) <= QTR_HI]
+            for a in list(years):
+                row = direct[(a, e)]
+                if not str(row[4]).upper().startswith("10-Q"):
+                    continue
+                if positive:
+                    bad = row[0] >= 0 and any(direct[k][0] > 1.02 * row[0] for k in direct if k[0] == a and k[1] < e)
+                else:
+                    bad = (a, e) in lead.get("dropped", ())
+                if bad:
+                    dropped[(a, e)] = row[3]
+                    del direct[(a, e)]
+                    years.remove(a)
+                    done["dropped"] += 1
+            for q in quarters:
+                value = direct[(q, e)][0]
+                if years:
+                    a = min(years, key=lambda x: abs(length(x, e) - 365))
+                    year = direct[(a, e)][0]
+                    # what the year had brought before this quarter: the nine-month figure, or
+                    # (without one) the largest single piece reported for the year so far
+                    ytd = direct.get((a, q - DAY))
+                    inside = [abs(direct[k][0]) for k in direct if k[0] >= a and k[1] < q]
+                    before = abs(ytd[0]) if ytd is not None else (max(inside) if inside else None)
+                    copy = year != 0 and abs(value - year) <= 0.005 * abs(year) and before is not None \
+                        and before >= 0.10 * abs(year)
+                    too_big = positive and year > 0 and value > 0.6 * year and ytd is not None and ytd[0] > 0.55 * year
+                    if copy or too_big:
+                        del direct[(q, e)]
+                        done["duplicate"] += 1
+                    continue
+                target = None
+                if positive:
+                    for k in list(direct):
+                        if k[1] == q - DAY and 250 <= length(*k) <= 290 and YEAR_LO <= length(k[0], e) <= YEAR_HI:
+                            ytd = direct[k][0]
+                            if ytd > 0 and 1.05 * ytd < value < 2.2 * ytd:
+                                target = (k[0], e)
+                elif (q, e) in lead.get("moved", {}) and lead["moved"][(q, e)][1] == direct[(q, e)][3]:
+                    target = lead["moved"][(q, e)][0]
+                if target is not None and target not in direct:
+                    moved[(q, e)] = (target, direct[(q, e)][3])
+                    direct[target] = direct.pop((q, e))
+                    done["moved"] += 1
+        if trial:
+            return
+        if name == "revenue":
+            self.cache["revenue_fixes"] = {"moved": moved, "dropped": dropped}
+        if any(done.values()):
+            self.repairs[name] = {k: v for k, v in done.items() if v}
+
+    def revenue_fixes(self):
+        self.sec_periods("revenue")
+        return self.cache.get("revenue_fixes") or {}
+
+    def capex_extras(self, main):
+        """{period: amount} to add to the capital spending line `main`: what the company spent
+        on software and on other intangibles, which many show on lines of their own.
+
+        Software: the combined line when a company has one, else what was developed plus what
+        was bought.  Other intangibles (licences, spectrum, capitalised development) count up
+        to twice the company's own usual yearly amount: a purchase far above it is the
+        acquisition of a brand, a product or a block of spectrum - a one-off like buying a
+        business, not a running cost.  With fewer than three years to tell what is usual, the
+        limit is the rest of that period's capital spending."""
+        total, dev, buy, other = (self.sec_periods(n) for n in (
+            "capex_software", "capex_software_dev", "capex_software_buy", "capex_intangibles"))
+        yearly = [max(0.0, v[0]) for k, v in other.items() if YEAR_LO <= length(*k) <= YEAR_HI]
+        usual = median(yearly) if len(yearly) >= 3 else None
+        out = {}
+        for k, row in main.items():
+            soft = total[k][0] if k in total else (dev[k][0] if k in dev else 0.0) + (buy[k][0] if k in buy else 0.0)
+            soft = max(0.0, soft)
+            more = max(0.0, other[k][0]) if k in other else 0.0
+            if more:
+                limit = max(0.0, row[0]) + soft if usual is None else 2.0 * usual * length(*k) / 365.0
+                more = min(more, limit)
+            if soft + more > 0:
+                out[k] = soft + more
+        return out
 
     def flow(self, name):
         if name in self.cache:
@@ -415,8 +649,10 @@ class Company(object):
             self.fix_units(name, direct)
         if name == "revenue":
             self.rebuild_revenue(direct)
-        # "yq:" rows: quarters from the quote source for periods the filings data lacks
-        if self.rows("yq:" + name, kind) and self.supplement_ok(name, direct, kind):
+        # "yq:" rows: quarters from the quote source for periods the filings data lacks.
+        # Capital spending is not joined period by period: the two sources draw its scope
+        # differently, so the trailing year is taken from one or the other (see capex_ttm).
+        if name != "capex" and self.rows("yq:" + name, kind) and self.supplement_ok(name, direct, kind):
             before = dict(direct)
             # a period the filings give, stated or as a difference of two stated periods
             # (the fourth quarter = full year - nine months), keeps the filings' figure
@@ -444,6 +680,157 @@ class Company(object):
         if before is None or now is None:
             return False
         return Flow(before, True).ttm(end) is None
+
+    # ---- the quote source's own figures -------------------------------------
+    def source_flow(self, name):
+        """The quote source's own periods of one line ("yc:" rows) as a Flow; None without any."""
+        k = ("src", name)
+        if k not in self.cache:
+            _, kind, additive = self.item(name)
+            direct = {}
+            for row in self.rows("yc:" + name, kind):
+                if row[0] is None or row[2] is None:
+                    continue
+                span = (to_date(row[0]), to_date(row[1]))
+                if span[1] >= span[0] and span not in direct:
+                    direct[span] = (float(row[2]), row[5] or "", "yc:" + name, row[4] or "", row[3] or "")
+            self.cache[k] = Flow(direct, additive) if direct else None
+        return self.cache[k]
+
+    def source_ttm(self, name, end, tolerance=6):
+        """Trailing year of a line at `end` on the quote source's own figures: its trailing
+        table ("yt:" rows) or its quarters chained end to end.  None when it has neither."""
+        _, kind, _ = self.item(name)
+        best = None
+        for row in self.rows("yt:" + name, kind):
+            if row[2] is None:
+                continue
+            gap = abs((to_date(row[1]) - end).days)
+            if gap <= tolerance and (best is None or gap < best[0]):
+                best = (gap, float(row[2]))
+        if best is not None:
+            return best[1]
+        f = self.source_flow(name)
+        if f is None:
+            return None
+        for e in sorted(f.near(end, tolerance), key=lambda x: abs((x - end).days)):
+            v = f.ttm(e)
+            if v is not None:
+                return v
+        return None
+
+    def source_allowed(self, name):
+        """May a trailing figure be read straight from the quote source?  Only where its
+        quarters were accepted for joining to the filings (supplement_ok)."""
+        self.flow(name)
+        verdict = self.supplement.get(name)
+        return verdict in ("same", "close") or (verdict == "unchecked" and name in SUPPLEMENT_ALONE)
+
+    def trailing_value(self, name, end):
+        """Trailing year of a line at `end`: chained from reported periods, else the quote
+        source's own trailing figure where that source is accepted for the line.
+        Returns (value, from_source)."""
+        v = self.flow(name).ttm(end)
+        if v is not None:
+            return v, False
+        if self.source_allowed(name):
+            v = self.source_ttm(name, end)
+            if v is not None:
+                return v, True
+        return None, False
+
+    def trailing_back(self, name, end, days=CARRY_DAYS):
+        """Trailing year of a cash flow line as of the latest earlier period end (within `days`)
+        at which it can be put together -> (value, that end) or (None, None).  Capital spending
+        falls back further on the last completed fiscal year (within 460 days)."""
+        _, kind, _ = self.item(name)
+        ends = {e for e in self.flow(name).ends if 0 < (end - e).days <= days}
+        src = self.source_flow(name)
+        if src is not None:
+            ends.update(e for e in src.ends if 0 < (end - e).days <= days)
+        for row in self.rows("yt:" + name, kind):
+            e = to_date(row[1])
+            if 0 < (end - e).days <= days:
+                ends.add(e)
+        for e in sorted(ends, reverse=True):
+            v = self.capex_ttm(e)[0] if name == "capex" else self.trailing_value(name, e)[0]
+            if v is not None:
+                return v, e
+        if name == "capex":
+            for e in reversed(self.fiscal_years()):
+                if 0 <= (end - e).days <= 460:
+                    v = self.capex_annual(e)[0]
+                    if v is not None:
+                        return v, e
+        return None, None
+
+    def annual_value(self, name, fy_end):
+        """Figure of one fiscal year: the reported full-year period, else (for lines that add
+        up) the periods of that year chained end to end."""
+        f = self.flow(name)
+        v = f.annual().get(fy_end)
+        if v is None and self.item(name)[2]:
+            t = f.trailing(fy_end)
+            v = None if t is None else t[0]
+        return v
+
+    # ---- capital spending ---------------------------------------------------
+    def capex_second_line(self, end, days=500):
+        """Does the company report an "other ..." capital spending tag in recent periods that is
+        not the line used?"""
+        used = self.sec_periods("capex")
+        for tag in FLOW["capex"][-2:]:
+            for row in self.rows(tag, "money"):
+                if row[0] is None or not row[2]:
+                    continue
+                k = (to_date(row[0]), to_date(row[1]))
+                if 0 <= (end - k[1]).days <= days and k in used and used[k][2] != tag:
+                    return True
+        return False
+
+    def capex_scope(self):
+        """How much more the quote source counts as capital spending than the filings' tags
+        give (1.0 = the same or less).  The typical ratio over the fiscal years both have:
+        companies show parts of their spending on lines of their own, which the source adds in."""
+        if "capex_scope" not in self.cache:
+            ratios = []
+            src = self.source_flow("capex")
+            if src is not None:
+                own = self.flow("capex").annual()
+                for e, v in src.annual().items():
+                    near = [x for x in own if abs((x - e).days) <= 6]
+                    if near and v > 0 and own[near[0]] > 0:
+                        ratios.append(v / own[near[0]])
+            k = median(ratios)
+            self.cache["capex_scope"] = 1.0 if k is None or k < 1.02 else k
+        return self.cache["capex_scope"]
+
+    def capex_pick(self, own, src):
+        """The larger of the filings' figure and the quote source's -> (value, how).
+        how: "sec", "quote" (the filings have none) or "quote_higher"."""
+        if own is None:
+            return (None, None) if src is None else (src, "quote")
+        if src is not None:
+            return (src, "quote_higher") if src > 1.02 * own else (own, "sec")
+        k = self.capex_scope()
+        return (own * k, "quote_higher") if k > 1.0 else (own, "sec")
+
+    def capex_ttm(self, end):
+        """Capital spending of the trailing year at `end` -> (value, how).  A negative result
+        (year-to-date figures that were restated in between) counts as unknown."""
+        own, src = self.flow("capex").ttm(end), self.source_ttm("capex", end)
+        return self.capex_pick(None if own is not None and own < 0 else own,
+                               None if src is not None and src < 0 else src)
+
+    def capex_annual(self, fy_end):
+        """Capital spending of one fiscal year -> (value, how)."""
+        src = self.source_flow("capex")
+        other = None
+        if src is not None:
+            yearly = src.annual()
+            near = [x for x in yearly if abs((x - fy_end).days) <= 6]
+            other = yearly[near[0]] if near else None
+        return self.capex_pick(self.annual_value("capex", fy_end), other)
 
     # ---- unit errors -----------------------------------------------------
     def unit_fixes(self):
@@ -652,10 +1039,25 @@ class Company(object):
             use(costs, "derived:costs+pretax")
 
     def latest_end(self):
-        """End date of the most recent reported period."""
+        """End date of the most recent reported period.
+
+        The quote source's trailing-twelve-month tables can carry a company one period beyond
+        its single quarters: for a while after a report the source shows the new quarter only
+        in part (EPS, but not yet net income), while its trailing table is complete.  When
+        that table gives both profit and revenue for a date later than every period at hand,
+        and the source is accepted for both lines, that date is the latest period."""
         ends = [self.flow(n).latest_end() for n in ("net_income", "revenue", "cfo", "pretax_income")]
         ends = [e for e in ends if e is not None]
-        return max(ends) if ends else None
+        end = max(ends) if ends else None
+        if "source_end" not in self.cache:
+            self.cache["source_end"] = None
+            rows = {n: {to_date(r[1]) for r in self.rows("yt:" + n, "money") if r[2] is not None}
+                    for n in ("net_income", "revenue")}
+            both = sorted(rows["net_income"] & rows["revenue"])
+            if both and end is not None and (both[-1] - end).days > 20 \
+                    and self.source_allowed("net_income") and self.source_allowed("revenue"):
+                self.cache["source_end"] = both[-1]
+        return self.cache["source_end"] or end
 
     def fiscal_years(self):
         """Fiscal year end dates (ascending).
@@ -663,6 +1065,8 @@ class Company(object):
         Some companies also print "twelve months ended" columns in their quarterly reports;
         those are year-long periods but not fiscal years, so periods whose latest filing is a
         quarterly report do not count (unless the company has nothing else)."""
+        if "fiscal_years" in self.cache:
+            return self.cache["fiscal_years"]
         votes, strict = {}, {}
         for n in ("net_income", "revenue", "cfo", "pretax_income", "operating_income"):
             f = self.flow(n)
@@ -679,6 +1083,7 @@ class Company(object):
                     out[-1] = e
                 continue
             out.append(e)
+        self.cache["fiscal_years"] = out
         return out
 
     def year_ago(self, name, end):
@@ -757,6 +1162,15 @@ class Company(object):
         dates = self.cache["balance_dates"]
         i = bisect.bisect_left(dates, date - dt.timedelta(days=tolerance))
         return i < len(dates) and dates[i] <= date + dt.timedelta(days=tolerance)
+
+    def balance_end(self, end, back=130):
+        """The date of the balance sheet to use for the period ending at `end`: that date, or -
+        when no balance sheet for it is at hand yet - the latest earlier one within `back` days."""
+        dates = set(self.stock("total_assets")) | set(self.stock("equity"))
+        if any(abs((d - end).days) <= 10 for d in dates):
+            return end
+        earlier = [d for d in dates if 0 < (end - d).days <= back]
+        return max(earlier) if earlier else end
 
     def tag_at(self, name, date, tolerance=10):
         """Name of the tag that supplies `name` at `date` ("" when there is none)."""
@@ -977,8 +1391,8 @@ def year_snapshot(co, fy_end):
     """Standardised figures for one completed fiscal year."""
     s = {"fy_end": fy_end.isoformat()}
     for name in ANNUAL_ITEMS:
-        s[name] = co.flow(name).annual().get(fy_end)
-    s["eps_diluted"] = co.flow("eps_diluted").annual().get(fy_end)
+        s[name] = co.capex_annual(fy_end)[0] if name == "capex" else co.annual_value(name, fy_end)
+    s["eps_diluted"] = co.annual_value("eps_diluted", fy_end)
     s["shares_diluted"] = co.flow("shares_diluted").annual().get(fy_end)
     if s["gross_profit"] is None and s["revenue"] is not None and s["cogs"] is not None:
         s["gross_profit"] = s["revenue"] - s["cogs"]
@@ -1117,15 +1531,40 @@ TTM_ITEMS = ("revenue", "cogs", "gross_profit", "operating_income", "da", "inter
 
 
 def ttm_block(co, end):
-    """Trailing-twelve-month figures at a period end."""
-    t = {name: co.flow(name).ttm(end) for name in TTM_ITEMS}
+    """Trailing-twelve-month figures at a period end.
+
+    Two fall-backs, both reported in the result:
+      "from_source"  lines that could not be chained from reported periods and come from the
+                     quote source's own trailing table (only lines the source states the same
+                     way as the filings, see Company.source_allowed)
+      "as_of"        {line: date} - cash flow lines whose trailing year ends earlier than `end`,
+                     because the cash flow statement of the newest quarter is not available yet
+    "capex_how" says where capital spending comes from (Company.capex_pick)."""
+    t, from_source, as_of = {}, [], {}
+    for name in TTM_ITEMS:
+        if name == "capex":
+            t[name], t["capex_how"] = co.capex_ttm(end)
+        else:
+            t[name], src = co.trailing_value(name, end)
+            if src:
+                from_source.append(name)
+    for name in CARRIED:
+        if t[name] is None:
+            v, e = co.trailing_back(name, end)
+            if v is not None:
+                t[name], as_of[name] = v, e.isoformat()
+                if name == "capex":
+                    t["capex_how"] = co.capex_ttm(e)[1] or co.capex_annual(e)[1]
     if t["gross_profit"] is None and t["revenue"] is not None and t["cogs"] is not None:
         t["gross_profit"] = t["revenue"] - t["cogs"]
     t["fcf"] = None if t["cfo"] is None else t["cfo"] - (t["capex"] or 0.0)
     t["ebit"] = ebit_of(t["operating_income"], t["pretax_income"], t["interest_expense"], t["net_income"], t["tax"])
     t["ebit_estimated"] = t["operating_income"] is None and t["ebit"] is not None
     t["ebitda"] = None if t["ebit"] is None else t["ebit"] + (t["da"] or 0.0)
-    t["eps"] = co.flow("eps_diluted").ttm(end)
+    t["eps"], src = co.trailing_value("eps_diluted", end)
+    if src:
+        from_source.append("eps")
+    t["from_source"], t["as_of"] = from_source, as_of
     return t
 
 
@@ -1168,6 +1607,9 @@ def diluted_shares_filed(co, end):
 def analyze(facts, price=None, shares_hint=None, today=None, overlay=None, splits=None):
     """All fundamental figures for one company.
 
+    overlay["revenue_ttm"] (the quote source's trailing revenue) also serves to tell a
+    company's main revenue tag from a partial one (Company.revenue_tags).
+
     facts        compact EDGAR facts for the company
     price        latest share price (for market value based ratios); may be None
     shares_hint  share count from the quote source (used for market value when given)
@@ -1178,7 +1620,7 @@ def analyze(facts, price=None, shares_hint=None, today=None, overlay=None, split
     Returns a dict; values that cannot be computed are None.
     """
     overlay = overlay or {}
-    co = Company(facts, splits=splits)
+    co = Company(facts, splits=splits, anchors={"revenue": overlay.get("revenue_ttm")})
     fys = co.fiscal_years()
     out = {"currency": co.currency, "fiscal_year_ends": [e.isoformat() for e in fys[-12:]]}
     end = co.latest_end()
@@ -1194,7 +1636,8 @@ def analyze(facts, price=None, shares_hint=None, today=None, overlay=None, split
     out["latest_filed"] = min([k for k in known if k], default=None)
     # where the newest period comes from ("quote" = supplemented, see normalize.statement_facts)
     newest = [co.flow(n).tag.get(k, "") for n in ("net_income", "revenue") for k in co.flow(n).direct if k[1] == end]
-    out["latest_source"] = "quote" if newest and all(t.startswith("yq:") for t in newest) else "sec"
+    out["latest_source"] = "quote" if (newest and all(t.startswith("yq:") for t in newest)) \
+        or co.cache.get("source_end") == end else "sec"
     # an earlier report missing from the filings data and taken from the quote source instead
     # trailing figures that exist only thanks to the quote source's statements: a report missing
     # in the middle of the filings data (the item is there in other recent periods), or a line
@@ -1202,7 +1645,6 @@ def analyze(facts, price=None, shares_hint=None, today=None, overlay=None, split
     recent = co.sec_periods_recent(end)
     patched = [n for n in ("net_income", "revenue", "cfo") if co.filled(n, end)]
     out["gap_filled"] = out["latest_source"] == "sec" and any(n in recent for n in patched)
-    out["capex_source"] = "quote" if co.filled("capex", end) else "sec"
 
     # ---- annual history
     snaps = [year_snapshot(co, e) for e in fys[-11:]]
@@ -1225,6 +1667,21 @@ def analyze(facts, price=None, shares_hint=None, today=None, overlay=None, split
     elif "revenue" in patched and "revenue" not in recent:
         out["revenue_source"] = "quote"              # no revenue tag at all: the source's own quarters
     out["ttm"] = t
+    # capital spending: "sec" = the filings' tags, "quote" = the filings have none and the quote
+    # source's cash flow statement supplies it, "quote_higher" = the source counts more as
+    # capital spending than the tags give and the larger figure is used
+    out["capex_how"] = t.get("capex_how")
+    out["capex_source"] = "quote" if t.get("capex_how") == "quote" else "sec"
+    out["capex_scope"] = round(co.capex_scope(), 3)
+    latest_capex = max(co.sec_periods("capex"), key=lambda k: (k[1], k[0]), default=None)
+    out["capex_tag"] = None if latest_capex is None else co.sec_periods("capex")[latest_capex][2]
+    # a second line of capital spending next to the main one ("other property", "other productive
+    # assets") is not added in - it is sometimes a part of the main line, sometimes the purchase
+    # of businesses - but such a company is checked against the quote source's cash flow statement
+    out["capex_second_line"] = co.capex_second_line(end)
+    out["capex_checked"] = co.source_flow("capex") is not None or bool(co.rows("yt:capex", "money"))
+    out["ttm_as_of"] = dict(t.get("as_of") or {})
+    out["ttm_from_source"] = list(t.get("from_source") or [])
     prior_end = co.year_ago("net_income", end) or co.year_ago("revenue", end) or co.year_ago("cfo", end)
     if prior_end is not None:
         tp = ttm_block(co, prior_end)
@@ -1232,9 +1689,11 @@ def analyze(facts, price=None, shares_hint=None, today=None, overlay=None, split
         tp = {}
     out["ttm_year_ago"] = {k: tp.get(k) for k in ("revenue", "operating_income", "net_income", "eps", "cfo", "fcf")}
 
-    # ---- balance sheet at the latest period
-    b = balance_block(co, end)
+    # ---- balance sheet at the latest period (of the quarter before while the newest is missing)
+    b_end = co.balance_end(end)
+    b = balance_block(co, b_end)
     out["balance"] = b
+    out["balance_as_of"] = b_end.isoformat() if b_end != end else None
 
     # ---- share count
     sh_date, shares = co.latest_stock("shares_out")
@@ -1340,6 +1799,15 @@ def analyze(facts, price=None, shares_hint=None, today=None, overlay=None, split
     else:
         h["interest_coverage"] = None
     h["has_interest_data"] = t["interest_expense"] is not None
+    # the same two measures on a cash basis: operating cash flow before interest.  Used for
+    # property trusts, whose reported profit swings with gains on the sale of buildings.
+    cash_ebitda = None if t["cfo"] is None else t["cfo"] + (t["interest_expense"] or 0.0)
+    h["cash_ebitda"] = cash_ebitda
+    ok = cash_ebitda is not None and cash_ebitda > 0
+    h["debt_to_cash_ebitda"] = safe_div(debt_now, cash_ebitda) if ok else None
+    h["net_debt_to_cash_ebitda"] = safe_div(h["net_debt"], cash_ebitda) if ok and debt_now is not None else None
+    h["cash_interest_coverage"] = (cash_ebitda / t["interest_expense"]
+                                   if ok and t["interest_expense"] and t["interest_expense"] > 0 else None)
     h["current_ratio"] = safe_div(b["current_assets"], b["current_liabilities"])
     h["debt_to_equity"] = safe_div(debt_now, b["equity_all"]) if (b["equity_all"] or 0) > 0 else None
     h["equity_to_assets"] = safe_div(b["equity_all"], b["total_assets"])
@@ -1431,6 +1899,9 @@ def analyze(facts, price=None, shares_hint=None, today=None, overlay=None, split
         out["supplement"] = dict(co.supplement)
     if any(co.units_fixed.values()):                 # periods with share counts / EPS in a wrong unit
         out["unit_fixes"] = {k: v for k, v in co.units_fixed.items() if v}
+    if co.repairs:                                   # periods a filing states under wrong dates
+        out["period_repairs"] = {k: dict(v) for k, v in co.repairs.items()}
+    out["revenue_tag"] = co.cache.get("revenue_tag")
     return out
 
 
@@ -1450,8 +1921,9 @@ def valuation_block(price, shares, t, b, overlay=None):
     # market value over total profit (not price over EPS): stays right across share splits
     v["pe_ttm"] = safe_div(mc, pos(t.get("net_income"))) or safe_div(price, pos(t.get("eps")))
     v["earnings_yield"] = safe_div(t.get("net_income"), mc)
-    ffo = None if t.get("net_income") is None or t.get("da") is None else t["net_income"] + t["da"]
-    v["p_ffo"] = safe_div(mc, pos(ffo))
+    # market value over operating cash flow: for property trusts the stand-in for price / FFO
+    # (net income plus depreciation would count gains on the sale of buildings as earnings)
+    v["p_ffo"] = safe_div(mc, pos(t.get("cfo")))
     v["p_fcf"] = safe_div(mc, pos(t.get("fcf")))
     v["fcf_yield"] = safe_div(t.get("fcf"), mc)
     v["fcf_yield_ev"] = safe_div(t.get("fcf"), ev) if ev > 0 else None
@@ -1479,7 +1951,7 @@ HIST_MULTIPLES = (("pe", "pe_ttm"), ("ev_ebit", "ev_ebit"), ("p_fcf", "p_fcf"), 
                   ("p_book", "p_book"), ("ev_ebitda", "ev_ebitda"), ("p_ffo", "p_ffo"), ("p_sales", "p_sales"))
 
 
-def valuation_history(facts, month_prices, splits=None, years=10, price_now=None):
+def valuation_history(facts, month_prices, splits=None, years=10, price_now=None, anchors=None):
     """Month-end valuation multiples using only figures that were public at the time.
 
     month_prices  list of (date, split-adjusted close), ascending
@@ -1488,7 +1960,7 @@ def valuation_history(facts, month_prices, splits=None, years=10, price_now=None
                   history) and "stats" (where today sits in the company's own history)
     Returns {"series": {"pe": [(date, v)...], ...}, "now": {...}, "stats": {...}}
     """
-    co = Company(facts, splits=splits)             # share counts restated to today's basis
+    co = Company(facts, splits=splits, anchors=anchors)     # share counts restated to today's basis
     f_ni = co.flow("net_income")
     known = {}                                       # period end -> date it became public
     for (s, e) in f_ni.direct:

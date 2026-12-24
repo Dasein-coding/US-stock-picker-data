@@ -30,10 +30,15 @@ DEFAULT_CONFIG = {
         "piotroski_min": 5.0, "beneish_max": -1.78, "beneish_growth_excuse": 0.30,
         "max_data_age_days": 135, "min_years": 4,
         "bank_roe_min": 0.09, "financial_roe_min": 0.10, "utility_roe_min": 0.07,
-        "reit_debt_to_ebitda_max": 7.5, "reit_interest_coverage_min": 2.0,
+        # property trusts: both on a cash basis (operating cash flow before interest)
+        "reit_debt_to_ebitda_max": 7.5, "reit_interest_coverage_min": 3.0,
         "utility_interest_coverage_min": 2.0,
+        # trailing EPS against the quote source's figure: allowed gap (relative, or in dollars)
+        "eps_check_tolerance": 0.25, "eps_check_dollars": 0.20,
     },
-    "valuation": {"hist_cheap_pct": 0.35, "min_margin_of_safety": 0.15, "min_score": 55.0},
+    "valuation": {"hist_cheap_pct": 0.35, "min_margin_of_safety": 0.15, "min_score": 55.0,
+                  # expected earnings this far below the trailing ones replace them in the valuation
+                  "forward_cap": 0.85},
     "temporary": {"min_score": 50.0, "max_eps_cut_90d": -0.15},
     "model": {"equity_risk_premium": 0.045, "risk_free_default": 0.043, "terminal_growth": 0.025,
               "discount_min": 0.08, "discount_max": 0.11, "growth_max": 0.10, "growth_haircut": 0.7,
@@ -269,6 +274,20 @@ def gate(rec, sector_roic_median, cfg):
         checks.append(chk("口径一致性", gap <= 0.10, "年内累计收入与各季度之和相差 %s：公司重述过财务口径（分拆或出售业务）" % fp(gap),
                           "相差不超过 10%；超过时近十二个月数字混有新旧口径，不可靠"))
 
+    # the same figure from a second source: trailing EPS of the quote source.  A large gap means
+    # a figure in the filings data is wrong, the two cover different quarters, or the reported
+    # profit holds a one-off (a gain on the sale of a business) - in each case the earnings-
+    # based measures cannot be relied on without a look at the report
+    ours, theirs = num(t.get("eps")), num((rec.get("quote") or {}).get("eps_ttm"))
+    if ours is not None and theirs is not None:
+        gap = abs(ours - theirs)
+        ok = gap <= max(g["eps_check_dollars"], g["eps_check_tolerance"] * max(abs(ours), abs(theirs)))
+        checks.append(chk("数据核对", ok, "近十二个月 EPS：财报数据 %s，行情源 %s%s" % (
+            fnum(ours), fnum(theirs), "" if ok else "，相差过大（数据有误、两边所含季度不同，或利润含一次性项目）"),
+            "两个来源相差不超过 %s 或 %.2f 美元" % (fp(g["eps_check_tolerance"], 0), g["eps_check_dollars"])))
+    else:
+        checks.append(chk("数据核对", None, "行情源没有近十二个月 EPS，未能核对", "两个来源的近十二个月 EPS 大致相符", hard=False))
+
     if tmpl == "general":
         roic5, roic = m.get("roic_5y_median"), m.get("roic")
         ok5 = None if roic5 is None else (roic5 >= g["roic_5y_min"] or (sector_roic_median is not None and roic5 >= sector_roic_median))
@@ -313,11 +332,14 @@ def gate(rec, sector_roic_median, cfg):
         checks.append(chk("净资产收益率（近12个月）", None if roe is None else roe >= lim * 0.7, "ROE %s" % fp(roe),
                           "不低于 %s" % fp(lim * 0.7, 1)))
     elif tmpl == "reit":
-        de = h.get("debt_to_ebitda")
-        checks.append(chk("杠杆", None if de is None else de <= g["reit_debt_to_ebitda_max"], "负债/EBITDA %s" % fx(de),
+        # on a cash basis: reported profit of a property trust swings with gains on buildings sold
+        de = h.get("debt_to_cash_ebitda")
+        checks.append(chk("杠杆", None if de is None else de <= g["reit_debt_to_ebitda_max"],
+                          "负债/（经营现金流+利息）%s" % fx(de),
                           "不高于 %.1f 倍" % g["reit_debt_to_ebitda_max"], hard=de is not None))
-        ic = h.get("interest_coverage")
-        checks.append(chk("利息覆盖", None if ic is None else ic >= g["reit_interest_coverage_min"], "EBIT/利息 %s" % fx(ic),
+        ic = h.get("cash_interest_coverage")
+        checks.append(chk("利息覆盖", None if ic is None else ic >= g["reit_interest_coverage_min"],
+                          "（经营现金流+利息）/利息 %s" % fx(ic),
                           "不低于 %.1f 倍" % g["reit_interest_coverage_min"], hard=ic is not None))
         cfo = t.get("cfo")
         checks.append(chk("经营现金流", None if cfo is None else cfo > 0, "近十二个月 %s" % yi(cfo), "为正"))
@@ -444,6 +466,19 @@ def is_cyclical(rec, cfg):
                 or (sd is not None and sd > cfg["model"]["cyclical_margin_stdev"]))
 
 
+def forward_cap(rec, view, cfg):
+    """Expected EPS of the next twelve months when it is clearly below the trailing EPS (and at
+    least three analysts stand behind it), else None.
+
+    Trailing earnings then hold something that is not expected to repeat - a gain on a sale, a
+    tax item, a peak year - and a price / trailing earnings ratio would call the stock cheap
+    for that reason alone.  The valuation uses the lower figure."""
+    ttm, fwd = num(rec["fund"]["ttm"].get("eps")), num(view.get("eps_ntm"))
+    if ttm is None or fwd is None or ttm <= 0 or fwd <= 0 or view.get("thin") or not view.get("analysts"):
+        return None
+    return fwd if fwd < cfg["valuation"]["forward_cap"] * ttm else None
+
+
 def usable_history(key, s):
     """Is the history of a multiple steady enough to serve as a yardstick?
 
@@ -495,7 +530,11 @@ def fair_value(rec, view, rf, cfg):
         # now and over several years, so that neither a capex peak nor a one-off decides it;
         # for cyclical companies only the five-year averages count (no credit for a peak year)
         sbc = t.get("sbc") or 0.0
-        cands = [] if cyc else [t.get("net_income"), None if t.get("fcf") is None else t["fcf"] - sbc]
+        ni_now = t.get("net_income")
+        capped = forward_cap(rec, view, cfg)
+        if capped is not None and ni_now is not None:
+            ni_now = min(ni_now, capped * shares)   # trailing profit holds a one-off or sits at a peak
+        cands = [] if cyc else [ni_now, None if t.get("fcf") is None else t["fcf"] - sbc]
         ni_n = [y["net_income"] for y in years[-n:] if y.get("net_income") is not None]
         if len(ni_n) >= 3:
             cands.append(sum(ni_n) / len(ni_n))
@@ -521,7 +560,8 @@ def fair_value(rec, view, rf, cfg):
         out["method"] = "dcf"
         out["assumptions"] = {"owner_earnings": e0, "growth_5y": round(g1, 4), "discount_rate": round(r, 4),
                               "terminal_growth": gt, "beta_used": beta, "risk_free": rf, "cyclical": bool(cyc),
-                              "years_averaged": n, "implied_multiple": round(pv_multiple(g1, r, gt), 1)}
+                              "years_averaged": n, "implied_multiple": round(pv_multiple(g1, r, gt), 1),
+                              "forward_capped": capped is not None and not cyc}
     elif tmpl in ("bank", "financial"):
         equity = num(fund["balance"].get("equity"))
         roe = num(m.get("roe_5y_median")) or num(m.get("roe"))
@@ -551,13 +591,18 @@ HIST_KEYS = {"general": ("ev_ebit", "pe", "p_fcf", "ev_sales"), "bank": ("pe", "
              "financial": ("pe", "p_book"), "reit": ("p_ffo", "ev_ebitda", "p_book"),
              "utility": ("pe", "ev_ebitda", "p_book")}
 HIST_CN = {"ev_ebit": "EV/EBIT", "pe": "市盈率", "p_fcf": "市值/自由现金流", "ev_sales": "EV/收入",
-           "p_book": "市净率", "ev_ebitda": "EV/EBITDA", "p_ffo": "市值/(净利润+折旧)", "p_sales": "市销率"}
+           "p_book": "市净率", "ev_ebitda": "EV/EBITDA", "p_ffo": "市值/经营现金流", "p_sales": "市销率"}
 
 
-def own_history(rec):
-    """Where today's multiples sit in the company's own past.  Returns (average percentile, detail)."""
+def own_history(rec, cap=None):
+    """Where today's multiples sit in the company's own past.  Returns (average percentile, detail).
+
+    cap: expected EPS when it is clearly below the trailing EPS (forward_cap).  The price /
+    earnings ratio of today is then worked out on that figure before it is ranked in the
+    history - a ratio on earnings that hold a one-off would look cheaper than it is."""
     hist = rec.get("hist") or {}
     st, now = hist.get("stats") or {}, hist.get("now") or {}
+    series = hist.get("series") or {}
     keys = HIST_KEYS[rec["template"]]
     if rec.get("cyclical") and rec["template"] == "general":
         keys = ("ev_sales", "p_book", "p_sales")     # earnings multiples mislead at a cycle peak
@@ -568,9 +613,18 @@ def own_history(rec):
         s = st.get(k)
         if not s or (k == "p_book" and not usable_history(k, s)):
             continue
-        detail.append({"key": k, "name": HIST_CN[k], "now": now.get(k), "pct": s["pct"], "median": s["median"],
-                       "p25": s["p25"], "p75": s["p75"], "n": s["n"]})
-        pcts.append(s["pct"])
+        cur, pct, note = now.get(k), s["pct"], None
+        if k == "pe" and cap and rec.get("price") and series.get("pe"):
+            cur = round(rec["price"] / cap, 3)
+            vals = [v for _, v in series["pe"]]
+            pct = round(sum(1 for v in vals if v <= cur) / float(len(vals)), 3)
+            note = "forward"
+        row = {"key": k, "name": HIST_CN[k], "now": cur, "pct": pct, "median": s["median"],
+               "p25": s["p25"], "p75": s["p75"], "n": s["n"]}
+        if note:
+            row["basis"] = note
+        detail.append(row)
+        pcts.append(pct)
     return (sum(pcts) / len(pcts) if pcts else None), detail
 
 
@@ -579,6 +633,8 @@ def yields_for_peers(rec, view):
     v, tmpl = rec["fund"]["valuation"], rec["template"]
     out = {"earnings_yield": v.get("earnings_yield"),
            "fwd_yield": div(view.get("eps_ntm"), rec["price"])}
+    if tmpl == "reit":                               # reported profit includes gains on buildings sold
+        out.pop("earnings_yield")
     if tmpl == "general":
         out["ebit_yield"] = v.get("ebit_yield_ev")
         out["fcf_yield"] = v.get("fcf_yield")
@@ -720,6 +776,8 @@ def quality_inputs(rec):
     net_cash = bool(h.get("net_cash")) and h.get("debt") is not None
     nd = h.get("net_debt_to_ebitda")
     ic = h.get("interest_coverage")
+    if rec["template"] == "reit":
+        nd, ic = h.get("net_debt_to_cash_ebitda"), h.get("cash_interest_coverage")
     return {
         "roic_5y": m.get("roic_5y_median"), "roic": m.get("roic"), "roe_5y": m.get("roe_5y_median"),
         "roe": m.get("roe"), "op_margin": m.get("operating_margin"),
@@ -792,7 +850,8 @@ def score_universe(recs, cfg, today, rf=None, recent_picks=None, errors=None):
             r["temporary"] = temporary(r, r["view"], cfg)
             r["events"] = events(r, r["view"], today)
             r["fair"] = fair_value(r, r["view"], rf, cfg)
-            r["hist_pct"], r["hist_detail"] = own_history(r)
+            r["forward_cap"] = forward_cap(r, r["view"], cfg) if r["template"] == "general" else None
+            r["hist_pct"], r["hist_detail"] = own_history(r, r["forward_cap"])
             r["_q"] = quality_inputs(r)
             r["_y"] = yields_for_peers(r, r["view"])
             good.append(r)
@@ -923,6 +982,9 @@ def score_universe(recs, cfg, today, rf=None, recent_picks=None, errors=None):
         if r["scores"]["composite"] < pc["min_composite"]:
             r["stage_text"] = "通过全部筛选，但综合分 %.1f 低于推荐线 %.0f" % (r["scores"]["composite"], pc["min_composite"])
             continue
+        if r.get("price_stale"):
+            r["stage_text"] = "通过全部筛选，但最新一个交易日的行情没有取到（价格停留在 %s），今日不推荐" % r.get("price_date")
+            continue
         if (r.get("plan") or {}).get("status") != "ok":
             r["stage_text"] = "通过全部筛选，但无法生成建仓计划：" + str((r.get("plan") or {}).get("reason") or "")
             continue
@@ -1012,6 +1074,32 @@ def thesis(r, cfg):
         rk.append("财报数据里没有可用的收入总额：收入" + ("取自行情源" if f["revenue_source"] == "quote" else "由费用合计加税前利润（银行为净利息收入加非息收入）推算") + "，相关比率是近似值")
     if f.get("capex_source") == "quote":
         rk.append("公司的资本开支没有用通用标签披露，数字取自行情源的现金流量表，自由现金流及相关估值是近似值")
+    elif f.get("capex_how") == "quote_higher":
+        rk.append("行情源现金流量表中的资本开支高于财报通用标签的合计（公司把部分开支单列），自由现金流按较高的口径计算")
+    if r["template"] == "general" and not f.get("capex_checked") and f.get("capex_source") == "sec" \
+            and (f.get("capex_second_line") or "Other" in str(f.get("capex_tag") or "")):
+        rk.append("公司的资本开支分列在多个项目里，通用标签的合计可能偏低，本次未能与行情源的现金流量表核对，自由现金流可能偏高")
+    late = f.get("ttm_as_of") or {}
+    if late.get("cfo") or late.get("capex"):
+        names = [n for k, n in (("cfo", "经营现金流"), ("capex", "资本开支")) if late.get(k)]
+        rk.append("最新一季的现金流量表数据暂缺：%s是截至 %s 的近十二个月数字" % (
+            "、".join(names), "、".join(sorted({late[k] for k in ("cfo", "capex") if late.get(k)}))))
+    if f.get("ttm_from_source"):
+        cn = (("revenue", "收入"), ("operating_income", "营业利润"), ("net_income", "净利润"), ("eps", "EPS"), ("cfo", "经营现金流"))
+        named = [n for k, n in cn if k in f["ttm_from_source"]]
+        rest = len(set(f["ttm_from_source"]) - {k for k, _ in cn})
+        rk.append("近十二个月的%s%s取自行情源的滚动十二个月报表（财报数据缺一个季度）" % (
+            "、".join(named) or "部分项目", "等 %d 项" % (len(named) + rest) if rest and named else ""))
+    cap = r.get("forward_cap")
+    if cap:
+        rk.append("未来12个月 EPS 预期 %s 明显低于近十二个月 EPS %s：近十二个月利润可能含一次性收益或处在高位，市盈率分位和情景估值改按预期盈利计算"
+                  % (fnum(cap), fnum(f["ttm"].get("eps"))))
+    q_rev, own_rev = num((r.get("quote") or {}).get("total_revenue")), num(f["ttm"].get("revenue"))
+    if q_rev and own_rev and f.get("revenue_source") == "sec" and not 0.75 <= own_rev / q_rev <= 1.33:
+        rk.append("近十二个月收入与行情源相差较大（财报数据 %s，行情源 %s 美元），多为总额与净额、是否含税的口径差别，收入类比率仅供参考"
+                  % (yi(own_rev), yi(q_rev)))
+    if f.get("period_repairs"):
+        rk.append("财报数据里有期间标错的数字（如把全年数标在第四季度上），已按年度数和累计数校正")
     if f.get("gap_filled"):
         rk.append("近一年有一期财报没有进入 SEC 的结构化数据，那一季的数字取自行情源；按年度计算的指标可能停留在更早的财年")
     if h.get("debt_source") == "xbrl" and h.get("xbrl_debt_agrees") is False:

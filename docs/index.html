@@ -362,21 +362,34 @@ function viewPool() {
   <div class="tbl-wrap"><table id="pool-table"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
 }
 
+function statusNotes(st) {
+  const out = [], m = st.market || {}, b = st.build || {}, c = st.coverage || {};
+  if (m.source) out.push("运行时美股" + (m.open ? "仍在交易：当日未走完的行情不采用，结果按上一交易日收盘计算" : "已收盘") + "（依据：" + (m.source === "chart" ? "行情源的交易时段" : m.source === "clock" ? "纽约时间" : "离线数据") + "）");
+  if (st.stale_price_count) out.push("有 " + st.stale_price_count + " 只股票没有取到数据日的行情（" + (st.stale_prices || []).slice(0, 8).join("、") + "），不参与当日推荐");
+  if (isN(c.with_consensus)) out.push("有分析师一致预期的股票 " + c.with_consensus + " 只");
+  if (isN(c.capex_from_source) && c.capex_from_source) out.push("资本开支按行情源口径（高于或补足财报标签）的公司 " + c.capex_from_source + " 家");
+  if ((b.repaired || []).length) out.push("财报数据中期间标错、已校正的公司：" + b.repaired.slice(0, 20).join("、"));
+  if ((b.not_supplemented || []).length) out.push("SEC 数据滞后、且未能用行情源补上的公司：" + b.not_supplemented.slice(0, 15).join("；"));
+  return out.length ? `<ul class="pts">${out.map(x => `<li>${esc(x)}</li>`).join("")}</ul>` : "";
+}
 function viewStatus() {
   const st = D.data_status || {}, cfg = D.config;
-  const lab = {universe: "成分股名单", edgar: "SEC 财务数据", prices: "日线行情", quotes: "批量报价", estimates: "分析师预期", events: "财报惊喜、评级、内部人交易", statements: "季报补充（SEC 数据滞后的公司）"};
+  const lab = {universe: "成分股名单", edgar: "SEC 财务数据", prices: "日线行情", recent_bars: "最近几日行情（按日期再取一次）", quotes: "批量报价", quotes_retry: "批量报价（稍后再试）", chart_quotes: "单只行情（备用通道）", estimates: "分析师预期", events: "财报惊喜、评级、内部人交易", statements: "季报补充（SEC 数据滞后的公司）", cash_flow_checks: "资本开支核对（行情源现金流量表）"};
   const rows = Object.keys(lab).filter(k => st[k]).map(k => {
     const s = st[k], got = s.got ?? s.facts ?? s.total, asked = s.asked ?? s.companies;
-    const extra = [s.sp500, s.ndx, s.dow, s.stopped_early && ("提前停止：" + s.stopped_early), s.error, s.last_bar && ("最新日线 " + s.last_bar), isN(s.patched_from_quote) && s.patched_from_quote ? ("用报价补上最新一日 " + s.patched_from_quote + " 只") : "", (s.failed && s.failed.length) ? ("失败 " + s.failed.length + " 项，例如 " + s.failed.slice(0, 3).join("、")) : ""].filter(Boolean).join("；");
+    const extra = [s.sp500, s.ndx, s.dow, s.stopped_early && ("提前停止：" + s.stopped_early), s.error, s.last_bar && ("最新日线 " + s.last_bar), isN(s.added_by_second_request) && s.added_by_second_request ? ("再取一次补上最新一日 " + s.added_by_second_request + " 只") : "", isN(s.patched_from_quote) && s.patched_from_quote ? ("用报价补上最新一日 " + s.patched_from_quote + " 只") : "", s.live_bars_left_out ? ("盘中未走完的当日行情已剔除 " + s.live_bars_left_out + " 只") : "", s.behind_count ? ("仍缺 " + (s.session || "最新一日") + " 行情 " + s.behind_count + " 只") : "", s.retried ? ("重试 " + s.retried + " 只") : "", (s.failed && s.failed.length) ? ("失败 " + (s.failed_count || s.failed.length) + " 项，例如 " + s.failed.slice(0, 3).join("、")) : ""].filter(Boolean).join("；");
     return `<tr><td>${lab[k]}</td><td>${s.ok ? `<span style="color:var(--good)">正常</span>` : `<span style="color:var(--warn)">不完整</span>`}</td><td class="n">${got ?? "—"}${asked != null ? " / " + asked : ""}</td><td>${esc(extra)}</td></tr>`;
   }).join("");
   const w = cfg.weights, g = cfg.gate, cn = document.documentElement.classList.contains("cn-colors");
   return `<div class="box"><h2>数据状态</h2><p class="note">数据日期 ${esc(D.as_of)}，生成于 ${esc(D.generated_utc)} UTC，引擎版本 ${esc(D.engine)}${st.seconds ? "，运行 " + st.seconds + " 秒" : ""}。</p>
     <div class="tbl-wrap"><table><thead><tr><th>数据</th><th>状态</th><th class="n">取得 / 应取</th><th>说明</th></tr></thead><tbody>${rows || `<tr><td colspan="4">没有状态记录</td></tr>`}</tbody></table></div>
-    ${st.scoring_error_count ? `<p class="note" style="color:var(--warn)">有 ${st.scoring_error_count} 处计算出错并被跳过：${esc((st.scoring_errors || []).slice(0, 5).join("；"))}</p>` : ""}</div>
+    ${st.scoring_error_count ? `<p class="note" style="color:var(--warn)">有 ${st.scoring_error_count} 处计算出错并被跳过：${esc((st.scoring_errors || []).slice(0, 5).join("；"))}</p>` : ""}
+    ${statusNotes(st)}</div>
   <div class="box"><h2>筛选方法</h2>
-    <ul class="pts"><li>质量门槛（硬性）：一般企业看 ROIC（5年中位数不低于 ${pct(g.roic_5y_min, 0)} 或不低于行业中位数）、净负债/EBITDA 不高于 ${g.net_debt_to_ebitda_max} 倍、利息覆盖不低于 ${g.interest_coverage_min} 倍、近5年至少 ${g.fcf_positive_years_min} 年自由现金流为正、F-score 不低于 ${g.piotroski_min}、M-score 低于 ${g.beneish_max}；银行、保险、房地产信托、公用事业各用自己的指标。</li>
-    <li>估值：与自身十年历史比（分位不高于 ${pct(cfg.valuation.hist_cheap_pct, 0)}）或情景估值空间不低于 ${pct(cfg.valuation.min_margin_of_safety, 0)}，并与同行业比较；盈利随周期大幅波动的公司改用收入和净资产口径。</li>
+    <ul class="pts"><li>质量门槛（硬性）：一般企业看 ROIC（5年中位数不低于 ${pct(g.roic_5y_min, 0)} 或不低于行业中位数）、净负债/EBITDA 不高于 ${g.net_debt_to_ebitda_max} 倍、利息覆盖不低于 ${g.interest_coverage_min} 倍、近5年至少 ${g.fcf_positive_years_min} 年自由现金流为正、F-score 不低于 ${g.piotroski_min}、M-score 低于 ${g.beneish_max}；银行、保险、公用事业各用自己的指标，房地产信托按经营现金流口径看杠杆和利息覆盖（账面利润含出售物业的收益）。</li>
+    <li>数据核对：近十二个月 EPS 与行情源的数字相差超过 ${pct(g.eps_check_tolerance, 0)}（且超过 ${g.eps_check_dollars ?? "—"} 美元）的公司不通过门槛，需先对照财报查明原因（数据有误、所含季度不同，或利润含一次性项目）。</li>
+    <li>自由现金流 = 经营现金流 − 资本开支。资本开支包含公司单列的软件开发、软件购置和经常性的无形资产购置；对通过门槛的公司，再与行情源现金流量表核对，取较大的数字。</li>
+    <li>估值：与自身十年历史比（分位不高于 ${pct(cfg.valuation.hist_cheap_pct, 0)}）或情景估值空间不低于 ${pct(cfg.valuation.min_margin_of_safety, 0)}，并与同行业比较；盈利随周期大幅波动的公司改用收入和净资产口径。分析师对未来12个月的 EPS 预期明显低于近十二个月 EPS 时（低 ${pct(1 - cfg.valuation.forward_cap, 0)} 以上），市盈率分位和情景估值按预期盈利计算，避免把一次性收益当成便宜。</li>
     <li>暂时性：把近3个月的股价变动拆成“盈利预期变动”和“估值倍数变动”，再看预期修正方向、最新季度经营数据、是个股下跌还是行业一起跌。未来12个月 EPS 预期90天内下调超过 ${pct(-cfg.temporary.max_eps_cut_90d, 0)} 直接否决。</li>
     <li>择时：只在“上升趋势中的回调”“深跌后筑底”“财报大跌后企稳”这类形态给出建仓计划；仍在下跌或短期涨幅过大的进入观察名单。</li>
     <li>综合分权重：质量 ${w.quality}、估值 ${w.valuation}、暂时性 ${w.temporary}、择时 ${w.timing}、量化 ${w.quant}、事件 ${w.events}。每天最多推荐 ${cfg.picks.max_per_day} 只，同一行业最多 ${cfg.picks.max_per_sector} 只，${cfg.picks.repeat_block_days} 天内不重复推荐同一只。</li>

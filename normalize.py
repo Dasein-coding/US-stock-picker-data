@@ -122,7 +122,7 @@ def normalise_quote(info, today=None):
         "sector_y": g("sector"), "industry_y": g("industry"),
         "target_mean": num(g("targetMeanPrice")), "analysts": num(g("numberOfAnalystOpinions")),
         "rating_mean": num(g("recommendationMean")), "short_pct": num(g("shortPercentOfFloat")),
-        "quote_type": g("quoteType"),
+        "quote_type": g("quoteType"), "market_state": g("marketState"),
     }
     nxt = day(g("earningsTimestampStart")) or day(g("earningsTimestamp"))
     if nxt and nxt >= today.isoformat():
@@ -204,7 +204,8 @@ def normalise_estimates(raw, today=None):
         est["actions"] = acts[:40]
 
     buys, sells = [], 0
-    for _, row in rows_of(raw.get("insider_transactions")):
+    insider = rows_of(raw.get("insider_transactions"))
+    for _, row in insider:
         d = day(row.get("Start Date"))
         text = str(row.get("Text") or "")
         if not d or (today - dt.date.fromisoformat(d)).days > 200:
@@ -216,7 +217,9 @@ def normalise_estimates(raw, today=None):
             sells += 1
     if buys:
         est["insider_buys"] = buys
-    est["insider_sales_count"] = sells
+    if insider or isinstance(raw.get("insider_transactions"), dict):   # the list was fetched (it may be empty)
+        est["insider_sales_count"] = sells
+        est.setdefault("insider_buys", [])
     return est
 
 
@@ -261,6 +264,11 @@ def statement_facts(raw, after=None, boundaries=None):
     Every row is also returned under "yc:<item>" (never used as a figure): the fundamentals
     step compares those with the filings to see whether the source states the line the same
     way before it joins a "yq:" period to periods from the filings.
+
+    The source's own trailing-twelve-month tables ("ttm_income_stmt", "ttm_cashflow") are
+    returned under "yt:<item>" as one-year periods.  They are never joined to other periods:
+    the fundamentals step reads them only when a trailing figure cannot be chained (the
+    quarterly tables often have a quarter with some lines still empty).
     """
     out = {}
     if isinstance(after, str):
@@ -361,6 +369,33 @@ def statement_facts(raw, after=None, boundaries=None):
         table = raw.get(name)
         if isinstance(table, dict):
             flows(table, spans_of(table))
+
+    def trailing(table):
+        """The trailing-twelve-month column of a table -> "yt:" rows (one-year periods)."""
+        for pos, end in enumerate(columns(table)):
+            if not end:
+                continue
+            e = dt.date.fromisoformat(end)
+            try:
+                start = e.replace(year=e.year - 1) + one
+            except ValueError:                       # 29 February
+                start = e - dt.timedelta(days=364)
+            for label, row in zip(table.get("index") or [], table.get("data") or []):
+                label = str(label)
+                item, sign, unit = STATEMENT_FLOW.get(label), 1.0, "USD"
+                if item is None and label in STATEMENT_FLOW_NEGATED:
+                    item, sign = STATEMENT_FLOW_NEGATED[label], -1.0
+                if item is None and label == "Diluted EPS":
+                    item, unit = "eps_diluted", "USD/shares"
+                v = num(row[pos]) if item is not None and pos < len(row) else None
+                if v is not None:
+                    out.setdefault("yt:" + item, {}).setdefault(unit, []).append(
+                        [start.isoformat(), end, v * sign, "yahoo-ttm", end, end])
+
+    for name in ("ttm_income_stmt", "ttm_cashflow"):
+        table = raw.get(name)
+        if isinstance(table, dict):
+            trailing(table)
     if not out:
         return {}
     bal = raw.get("quarterly_balance_sheet")

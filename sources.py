@@ -50,6 +50,7 @@ FINANCIAL_FORMS = ("10-K", "10-K/A", "10-KT", "10-KT/A", "10-Q", "10-Q/A", "10-Q
                    "S-1", "S-1/A", "S-4", "S-4/A", "424B3", "424B4", "10-12B", "10-12B/A", "F-1", "F-1/A")
 EVENT_FORMS = {"10-K", "10-K/A", "10-Q", "10-Q/A", "8-K", "8-K/A", "20-F", "20-F/A", "40-F", "6-K",
                "NT 10-K", "NT 10-Q", "DEF 14A"}
+QUARTERLY_FORMS = ("10-Q", "10-Q/A", "10-QT")
 KEEP_TAGS = F.engine_tags()
 
 
@@ -317,7 +318,10 @@ def compact_facts(company_facts, annual_from, recent_from):
 
     Returns {"taxonomy:Tag": {unit: [[start|None, end, value, form, last_filed, first_filed], ...]}}.
     Only financial reports count (proxy statements repeat some figures in other scales).
-    For every period the most recently filed value is kept, with the first filing date.
+    For every period the most recently filed value is kept, with the first filing date -
+    except that for a full-year period the figure of an annual report (or of any document
+    other than a quarterly report) is never replaced by one from a later quarterly report:
+    quarterly reports have been seen to repeat a quarter's figure under the dates of the year.
     """
     kept = {}
     for taxonomy, tags in (company_facts.get("facts") or {}).items():
@@ -332,22 +336,24 @@ def compact_facts(company_facts, annual_from, recent_from):
                     if f.get("form") not in FINANCIAL_FORMS:
                         continue
                     end, start = f.get("end") or "", f.get("start")
+                    strong = True
                     if start:
                         days = day_count(start, end)
                         if days is None:
                             continue
                         if end < (annual_from if 330 <= days <= 400 else recent_from):
                             continue
+                        strong = not (330 <= days <= 400 and f.get("form") in QUARTERLY_FORMS)
                     elif end < annual_from:
                         continue
                     key = (start or "", end)
                     filed = f.get("filed") or ""
                     cur = best.get(key)
                     if cur is None:
-                        best[key] = [f.get("val"), f.get("form"), filed, filed]
+                        best[key] = [f.get("val"), f.get("form"), filed, filed, strong]
                     else:
-                        if filed >= cur[2]:
-                            cur[0], cur[1], cur[2] = f.get("val"), f.get("form"), filed
+                        if (strong, filed) >= (cur[4], cur[2]):
+                            cur[0], cur[1], cur[2], cur[4] = f.get("val"), f.get("form"), filed, strong
                         if filed and (not cur[3] or filed < cur[3]):
                             cur[3] = filed
                 if best:
@@ -603,6 +609,62 @@ def get_prices(symbols, period="10y", budget_s=600, log=print):
     return frames, status
 
 
+def get_recent_bars(symbols, days=12, budget_s=240, log=print):
+    """The last few daily bars again, this time asked for by explicit dates.
+
+    The long download asks for a range ("10y"), and that answer has been seen to end one
+    session early when the market is closed.  A request by dates is how the source's own
+    pages ask for prices.  Returns ({symbol: frame}, status)."""
+    import yfinance as yf
+    t0 = time.time()
+    start = (dt.datetime.now(dt.timezone.utc).date() - dt.timedelta(days=days)).isoformat()
+    frames, errors, size = {}, [], 50
+    for at in range(0, len(symbols), size):
+        if time.time() - t0 > budget_s:
+            errors.append("超出时间预算，后面的代码未下载")
+            break
+        chunk = symbols[at:at + size]
+        try:
+            df = yf.download(chunk, start=start, interval="1d", auto_adjust=False, actions=True,
+                             group_by="ticker", threads=True, progress=False, timeout=30)
+            frames.update(split_download(df, chunk))
+        except Exception as exc:
+            errors.append("%s: %s" % (type(exc).__name__, str(exc)[:160]))
+        time.sleep(2)
+    last = sorted(str(f["date"].iloc[-1]) for f in frames.values()) if frames else []
+    status = {"ok": len(frames) > 0.9 * len(symbols), "asked": len(symbols), "got": len(frames),
+              "errors": errors[:5], "seconds": round(time.time() - t0),
+              "last_bar": last[len(last) // 2] if last else None}
+    log("recent bars: %d of %d symbols in %.0fs, latest %s %s" % (
+        len(frames), len(symbols), time.time() - t0, status["last_bar"], errors[:1] or ""))
+    return frames, status
+
+
+def merge_bars(frame, recent):
+    """Add the rows of `recent` that are newer than the last row of `frame` -> (frame, rows added)."""
+    import pandas as pd
+    if frame is None or len(frame) == 0 or recent is None or len(recent) == 0:
+        return frame, 0
+    last = str(frame["date"].iloc[-1])[:10]
+    new = recent[(recent["date"].astype(str).str[:10] > last) & recent["close"].notna()]
+    if len(new) == 0:
+        return frame, 0
+    first = str(new["date"].iloc[0])[:10]
+    if (dt.date.fromisoformat(first) - dt.date.fromisoformat(last)).days > 7:
+        return frame, 0                           # a gap that large is a data problem, not missing days
+    new = new.reindex(columns=list(frame.columns))
+    return pd.concat([frame, new], ignore_index=True), len(new)
+
+
+def drop_from(frame, day):
+    """A frame without the bars dated `day` (ISO) or later -> (frame, rows dropped)."""
+    if frame is None or len(frame) == 0:
+        return frame, 0
+    keep = frame["date"].astype(str).str[:10] < day
+    n = int(len(frame) - keep.sum())
+    return (frame[keep].reset_index(drop=True), n) if n else (frame, 0)
+
+
 def splits_of(frame):
     """[(date, ratio)] from the split column of a tidy frame."""
     if "stocksplits" not in frame.columns:
@@ -639,59 +701,183 @@ def patch_last_bar(frame, quote):
 # --------------------------------------------------------------------------
 # Yahoo Finance: quotes and per-ticker data
 # --------------------------------------------------------------------------
-def get_quotes(symbols, log=print):
-    """Batch quotes -> ({symbol: raw quote dict}, status).  One request per 100 symbols."""
+def get_quotes(symbols, waits=(0, 20, 45), log=print):
+    """Batch quotes -> ({symbol: raw quote dict}, status).  One request per 100 symbols.
+
+    The request needs a session token of the source that is sometimes refused for a few
+    minutes; symbols that got no answer are asked again after a pause (two more times)."""
     t0 = time.time()
-    out, errors = {}, []
+    out, errors, tries = {}, [], 0
     try:
         from yfinance.const import _QUERY1_URL_
         from yfinance.data import YfData
         data = YfData(session=None)
-        for start in range(0, len(symbols), 100):
-            chunk = symbols[start:start + 100]
-            try:
-                res = data.get_raw_json(_QUERY1_URL_ + "/v7/finance/quote?",
-                                        params={"symbols": ",".join(chunk), "formatted": "false",
-                                                "lang": "en-US", "region": "US"}, timeout=30)
-                for q in ((res or {}).get("quoteResponse") or {}).get("result") or []:
-                    if q.get("symbol"):
-                        out[str(q["symbol"])] = q
-            except Exception as exc:
-                errors.append("%s: %s" % (type(exc).__name__, str(exc)[:160]))
-            time.sleep(1.0)
+        for wait in waits:
+            todo = [x for x in symbols if x not in out]
+            if not todo or (tries and len(out) > 0.9 * len(symbols)):
+                break                             # a few symbols the source does not know stay missing
+            if wait:
+                log("batch quotes: %d of %d so far, trying again in %ds" % (len(out), len(symbols), wait))
+                time.sleep(wait)
+            tries += 1
+            for start in range(0, len(todo), 100):
+                chunk = todo[start:start + 100]
+                try:
+                    res = data.get_raw_json(_QUERY1_URL_ + "/v7/finance/quote?",
+                                            params={"symbols": ",".join(chunk), "formatted": "false",
+                                                    "lang": "en-US", "region": "US"}, timeout=30)
+                    for q in ((res or {}).get("quoteResponse") or {}).get("result") or []:
+                        if q.get("symbol"):
+                            out[str(q["symbol"])] = q
+                except Exception as exc:
+                    errors.append("%s: %s" % (type(exc).__name__, str(exc)[:160]))
+                time.sleep(1.0)
     except Exception as exc:
         errors.append("%s: %s" % (type(exc).__name__, str(exc)[:160]))
-    status = {"ok": len(out) > 0.9 * len(symbols), "asked": len(symbols), "got": len(out),
+    status = {"ok": len(out) > 0.9 * len(symbols), "asked": len(symbols), "got": len(out), "tries": tries,
               "errors": errors[:5], "seconds": round(time.time() - t0)}
     log("batch quotes: %d of %d in %.1fs %s" % (len(out), len(symbols), time.time() - t0, errors[:1] or ""))
     return out, status
 
 
+def chart_json(symbol, span="5d"):
+    """Raw chart data of one symbol (daily bars of the last days plus the latest quote).
+    This request works without the session token that quotes and estimates need."""
+    from yfinance.const import _BASE_URL_
+    from yfinance.data import YfData
+    return YfData(session=None).get_raw_json(
+        _BASE_URL_ + "/v8/finance/chart/" + symbol,
+        params={"range": span, "interval": "1d", "includePrePost": "false", "events": "div,splits"}, timeout=20)
+
+
+def chart_quote(doc):
+    """Chart data -> the latest regular session as a small quote:
+    {"price", "date", "open", "high", "low", "volume", "time", "session_start", "session_end"}.
+    Times are seconds since 1970 (UTC); the date is the exchange's calendar date."""
+    res = (((doc or {}).get("chart") or {}).get("result") or [None])[0] or {}
+    meta = res.get("meta") or {}
+    price, when = N.num(meta.get("regularMarketPrice")), N.num(meta.get("regularMarketTime"))
+    if not price or not when:
+        return {}
+    offset = N.num(meta.get("gmtoffset"))
+    if offset is None:
+        offset = -5 * 3600.0
+    local = lambda t: (dt.datetime(1970, 1, 1) + dt.timedelta(seconds=float(t) + offset)).date().isoformat()   # noqa: E731
+    q = {"price": price, "date": local(when), "time": when, "high": N.num(meta.get("regularMarketDayHigh")),
+         "low": N.num(meta.get("regularMarketDayLow")), "volume": N.num(meta.get("regularMarketVolume"))}
+    stamps = res.get("timestamp") or []
+    bars = (((res.get("indicators") or {}).get("quote") or [None])[0]) or {}
+    for i in range(len(stamps) - 1, -1, -1):         # the bar of that session, when the data has it
+        if stamps[i] is not None and local(stamps[i]) == q["date"]:
+            for field in ("open", "high", "low", "volume"):
+                col = bars.get(field) or []
+                v = N.num(col[i]) if i < len(col) else None
+                if v is not None and (field == "open" or q.get(field) is None):
+                    q[field] = v
+            break
+    regular = ((meta.get("currentTradingPeriod") or {}).get("regular") or {})
+    q["session_start"], q["session_end"] = N.num(regular.get("start")), N.num(regular.get("end"))
+    return {k: v for k, v in q.items() if v is not None}
+
+
+def get_chart_quotes(symbols, budget_s=150, pause=0.15, log=print):
+    """Latest regular session of each symbol from its chart data -> ({symbol: quote}, status).
+    The fall-back for symbols whose quote could not be had any other way."""
+    t0 = time.time()
+    out, failed, streak = {}, [], 0
+    for sym in symbols:
+        if time.time() - t0 > budget_s or streak >= 10:
+            break
+        try:
+            q = chart_quote(chart_json(sym))
+        except Exception:
+            q = {}
+        if q:
+            out[sym] = q
+            streak = 0
+        else:
+            failed.append(sym)
+            streak += 1
+        time.sleep(pause)
+    status = {"ok": len(out) >= 0.8 * max(1, len(symbols)), "asked": len(symbols), "got": len(out),
+              "failed": failed[:30], "seconds": round(time.time() - t0)}
+    log("chart quotes: %d of %d in %.0fs" % (len(out), len(symbols), time.time() - t0))
+    return out, status
+
+
+def new_york(now):
+    """A UTC time as New York wall-clock time (falls back to UTC-5 without time zone data)."""
+    try:
+        from zoneinfo import ZoneInfo
+        return now.astimezone(ZoneInfo("America/New_York"))
+    except Exception:
+        return now.astimezone(dt.timezone(dt.timedelta(hours=-5)))
+
+
+def market_state(now=None, log=print):
+    """Is the US stock market in its regular session at this moment?
+
+    Returns {"open": bool, "today": New York calendar date, "session": date of the latest
+    session in the data or None, "source": "chart" | "clock", "last_close_day": the latest
+    weekday whose closing time has passed}.
+
+    Taken from the trading hours in the chart data of SPY, which know holidays and half days;
+    when that request fails, from the clock in New York (Monday to Friday, 9:30 to 16:00).
+    A session counts as open until 20 minutes after its close, because closing prices settle
+    a little after the bell.  While the session is open, today's bar is still moving and
+    must not be used as a daily close."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    ny = new_york(now)
+    done = ny.date() if ny.time() >= dt.time(16, 20) else ny.date() - dt.timedelta(days=1)
+    while done.weekday() >= 5:                       # the latest weekday whose close has passed
+        done -= dt.timedelta(days=1)                 # (a holiday is not known here)
+    out = {"open": False, "today": ny.date().isoformat(), "session": None, "source": "clock",
+           "last_close_day": done.isoformat(), "checked_utc": now.strftime("%Y-%m-%d %H:%M")}
+    try:
+        q = chart_quote(chart_json("SPY"))
+        if q.get("session_start") and q.get("session_end"):
+            out.update({"open": q["session_start"] <= now.timestamp() < q["session_end"] + 20 * 60,
+                        "session": q.get("date"), "source": "chart"})
+            log("market: %s (latest session %s, from the chart data)" % ("OPEN" if out["open"] else "closed", out["session"]))
+            return out
+    except Exception as exc:
+        out["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:120])
+    out["open"] = ny.weekday() < 5 and dt.time(9, 30) <= ny.time() < dt.time(16, 20)
+    log("market: %s (by the New York clock; chart data not available)" % ("OPEN" if out["open"] else "closed"))
+    return out
+
+
+def strip_live(quote, day):
+    """A quote without the fields of a session that is still running (dated `day` or later).
+    Returns True when something was removed."""
+    if not quote or not quote.get("date") or quote["date"] < day:
+        return False
+    for k in ("price", "date", "open", "high", "low", "volume", "prev_close", "time"):
+        quote.pop(k, None)
+    return True
+
+
 BASIC_SETS = ("eps_trend", "eps_revisions", "earnings_estimate", "revenue_estimate")
 DEEP_SETS = ("earnings_history", "calendar", "upgrades_downgrades", "insider_transactions")
-STATEMENT_SETS = ("quarterly_income_stmt", "quarterly_cashflow", "quarterly_balance_sheet", "income_stmt", "cashflow")
+STATEMENT_SETS = ("quarterly_income_stmt", "quarterly_cashflow", "quarterly_balance_sheet", "income_stmt", "cashflow",
+                  "ttm_income_stmt", "ttm_cashflow")
+# enough to check a company's capital spending against the quote source's cash flow statement
+CASHFLOW_SETS = ("quarterly_cashflow", "cashflow", "ttm_cashflow")
 
 
 def get_ticker_data(symbols, sets, with_info=True, budget_s=420, pause=0.25, log=print, label="tickers"):
     """Per-ticker datasets in the given order until the time budget or a failure streak ends it.
 
+    Symbols that failed are tried once more at the end: a refusal that lasts a few minutes
+    (seen at the start of a run) otherwise costs exactly the symbols that matter most, since
+    the list is in order of priority.
+
     Returns ({symbol: {"info": {...}, "<dataset>": plain object, ...}}, status).
     """
     import yfinance as yf
     t0 = time.time()
-    out, failed, streak, waits, stopped = {}, [], 0, 0, None
-    for sym in symbols:
-        if time.time() - t0 > budget_s:
-            stopped = "超出时间预算"
-            break
-        if streak >= 8:
-            if waits >= 2:
-                stopped = "连续失败，停止（可能被限流）"
-                break
-            waits += 1
-            log("%s: %d failures in a row, pausing 60s" % (label, streak))
-            time.sleep(60)
-            streak = 0
+
+    def fetch(sym):
         doc, good = {}, False
         try:
             ticker = yf.Ticker(sym)
@@ -710,14 +896,44 @@ def get_ticker_data(symbols, sets, with_info=True, budget_s=420, pause=0.25, log
                     doc.setdefault("_errors", {})[name] = "%s: %s" % (type(exc).__name__, str(exc)[:100])
         except Exception as exc:
             doc.setdefault("_errors", {})["ticker"] = "%s: %s" % (type(exc).__name__, str(exc)[:100])
-        if good:
-            out[sym] = doc
-            streak = 0
-        else:
-            failed.append(sym)
-            streak += 1
-        time.sleep(pause)
+        return doc, good
+
+    def sweep(todo, max_waits):
+        failed, streak, waits, stopped = [], 0, 0, None
+        for i, sym in enumerate(todo):
+            if time.time() - t0 > budget_s:
+                stopped = "超出时间预算"
+                failed.extend(todo[i:])
+                break
+            if streak >= 8:
+                if waits >= max_waits:
+                    stopped = "连续失败，停止（可能被限流）"
+                    failed.extend(todo[i:])
+                    break
+                waits += 1
+                log("%s: %d failures in a row, pausing 60s" % (label, streak))
+                time.sleep(60)
+                streak = 0
+            doc, good = fetch(sym)
+            if good:
+                out[sym] = doc
+                streak = 0
+            else:
+                failed.append(sym)
+                streak += 1
+            time.sleep(pause)
+        return failed, stopped
+
+    out = {}
+    failed, stopped = sweep(list(symbols), 2)
+    retried = 0
+    if failed and not stopped and time.time() - t0 < budget_s:
+        retried = len(failed)
+        log("%s: trying %d failed symbols once more" % (label, retried))
+        time.sleep(10)
+        failed, stopped = sweep(failed, 1)
     status = {"ok": len(out) >= 0.8 * max(1, len(symbols)), "asked": len(symbols), "got": len(out),
-              "failed": failed[:30], "stopped_early": stopped, "seconds": round(time.time() - t0)}
+              "failed": failed[:30], "failed_count": len(failed), "retried": retried,
+              "stopped_early": stopped, "seconds": round(time.time() - t0)}
     log("%s: %d of %d in %.0fs%s" % (label, len(out), len(symbols), time.time() - t0, " (%s)" % stopped if stopped else ""))
     return out, status
