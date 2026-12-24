@@ -1,5 +1,5 @@
 {
- "started_utc": "2026-12-24 07:24",
+ "started_utc": "2026-12-24 11:46",
  "today": "2026-12-24",
  "universe": {
   "sp500": "Wikipedia，503 只",
@@ -17,7 +17,7 @@
   "unmapped": [],
   "merged_predecessors": 2,
   "stopped_early": null,
-  "seconds": 172
+  "seconds": 174
  },
  "prices": {
   "ok": true,
@@ -25,9 +25,9 @@
   "got": 534,
   "missing": [],
   "errors": [],
-  "seconds": 69,
+  "seconds": 59,
   "last_bar": "2026-12-23",
-  "patched_from_quote": 1,
+  "patched_from_quote": 0,
   "added_by_second_request": 0,
   "live_bars_left_out": 0,
   "behind": [],
@@ -40,14 +40,14 @@
   "session": "2026-12-23",
   "source": "chart",
   "last_close_day": "2026-12-23",
-  "checked_utc": "2026-12-24 07:28"
+  "checked_utc": "2026-12-24 11:50"
  },
  "recent_bars": {
   "ok": true,
   "asked": 534,
   "got": 534,
   "errors": [],
-  "seconds": 44,
+  "seconds": 32,
   "last_bar": "2026-12-23"
  },
  "quotes": {
@@ -56,7 +56,7 @@
   "got": 518,
   "tries": 1,
   "errors": [],
-  "seconds": 7
+  "seconds": 6
  },
  "statements": {
   "ok": true,
@@ -66,7 +66,7 @@
   "failed_count": 0,
   "retried": 0,
   "stopped_early": null,
-  "seconds": 66
+  "seconds": 57
  },
  "estimates": {
   "ok": true,
@@ -76,7 +76,7 @@
   "failed_count": 0,
   "retried": 0,
   "stopped_early": null,
-  "seconds": 240
+  "seconds": 206
  },
  "cash_flow_checks": {
   "ok": true,
@@ -86,7 +86,7 @@
   "failed_count": 0,
   "retried": 0,
   "stopped_early": null,
-  "seconds": 123
+  "seconds": 108
  },
  "events": {
   "ok": true,
@@ -96,7 +96,7 @@
   "failed_count": 0,
   "retried": 0,
   "stopped_early": null,
-  "seconds": 43
+  "seconds": 37
  },
  "build": {
   "no_facts": [],
@@ -257,8 +257,8 @@
   "supplemented": 33,
   "capex_from_source": 54
  },
- "finished_utc": "2026-12-24 07:39",
- "seconds": 897,
+ "finished_utc": "2026-12-24 11:58",
+ "seconds": 760,
  "as_of": "2026-12-23",
  "document_mb": 3.31,
  "stale_price_count": 0
