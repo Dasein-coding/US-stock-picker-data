@@ -1,5 +1,5 @@
 {
- "started_utc": "2026-12-24 05:11",
+ "started_utc": "2026-12-24 07:24",
  "today": "2026-12-24",
  "universe": {
   "sp500": "Wikipedia，503 只",
@@ -17,7 +17,7 @@
   "unmapped": [],
   "merged_predecessors": 2,
   "stopped_early": null,
-  "seconds": 173
+  "seconds": 172
  },
  "prices": {
   "ok": true,
@@ -25,9 +25,9 @@
   "got": 534,
   "missing": [],
   "errors": [],
-  "seconds": 82,
+  "seconds": 69,
   "last_bar": "2026-12-23",
-  "patched_from_quote": 82,
+  "patched_from_quote": 1,
   "added_by_second_request": 0,
   "live_bars_left_out": 0,
   "behind": [],
@@ -40,14 +40,14 @@
   "session": "2026-12-23",
   "source": "chart",
   "last_close_day": "2026-12-23",
-  "checked_utc": "2026-12-24 05:16"
+  "checked_utc": "2026-12-24 07:28"
  },
  "recent_bars": {
   "ok": true,
   "asked": 534,
   "got": 534,
   "errors": [],
-  "seconds": 47,
+  "seconds": 44,
   "last_bar": "2026-12-23"
  },
  "quotes": {
@@ -66,7 +66,7 @@
   "failed_count": 0,
   "retried": 0,
   "stopped_early": null,
-  "seconds": 71
+  "seconds": 66
  },
  "estimates": {
   "ok": true,
@@ -76,7 +76,7 @@
   "failed_count": 0,
   "retried": 0,
   "stopped_early": null,
-  "seconds": 284
+  "seconds": 240
  },
  "cash_flow_checks": {
   "ok": true,
@@ -86,7 +86,7 @@
   "failed_count": 0,
   "retried": 0,
   "stopped_early": null,
-  "seconds": 127
+  "seconds": 123
  },
  "events": {
   "ok": true,
@@ -96,7 +96,7 @@
   "failed_count": 0,
   "retried": 0,
   "stopped_early": null,
-  "seconds": 44
+  "seconds": 43
  },
  "build": {
   "no_facts": [],
@@ -238,6 +238,13 @@
    "TKO",
    "TSCO",
    "VLTO"
+  ],
+  "capex_missing": [
+   "ABNB：季度表没有资本开支一行（2026-09-30、2026-06-30；相近的行：Purchase Of Investment）；年度表 2/5 列有数（2025-12-31、2024-12-31）；滚动表没有资本开支一行（2026-09-30；相近的行：Purchase Of Investment）",
+   "COIN：季度表没有资本开支一行（2026-09-30、2026-06-30；相近的行：Purchase Of Investment、Purchase Of Business）；年度表 3/5 列有数（2025-12-31、2024-12-31）；滚动表没有资本开支一行（2026-09-30；相近的行：Purchase Of Investment、Purchase Of Business）",
+   "FER：季度表无；年度表 4/5 列有数（2025-12-31、2024-12-31）；滚动表 1/1 列有数（2025-06-30）",
+   "PDD：季度表没有资本开支一行（2026-09-30、2026-06-30；相近的行：无）；年度表 4/5 列有数（2025-12-31、2024-12-31）；滚动表没有资本开支一行（2026-09-30；相近的行：无）",
+   "VEEV：季度表没有资本开支一行（2026-07-31、2026-04-30；相近的行：Purchase Of Investment、Purchase Of Business）；年度表没有资本开支一行（2026-01-31、2025-01-31；相近的行：Purchase Of Investment、Purchase Of Business）；滚动表没有资本开支一行（2026-07-31；相近的行：Purchase Of Investment）"
   ]
  },
  "coverage": {
@@ -250,9 +257,9 @@
   "supplemented": 33,
   "capex_from_source": 54
  },
- "finished_utc": "2026-12-24 05:27",
- "seconds": 932,
+ "finished_utc": "2026-12-24 07:39",
+ "seconds": 897,
  "as_of": "2026-12-23",
- "document_mb": 3.28,
+ "document_mb": 3.31,
  "stale_price_count": 0
 }
