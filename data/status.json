@@ -1,5 +1,5 @@
 {
- "started_utc": "2026-12-24 11:46",
+ "started_utc": "2026-12-24 12:17",
  "today": "2026-12-24",
  "universe": {
   "sp500": "Wikipedia，503 只",
@@ -17,7 +17,7 @@
   "unmapped": [],
   "merged_predecessors": 2,
   "stopped_early": null,
-  "seconds": 174
+  "seconds": 172
  },
  "prices": {
   "ok": true,
@@ -25,7 +25,7 @@
   "got": 534,
   "missing": [],
   "errors": [],
-  "seconds": 59,
+  "seconds": 75,
   "last_bar": "2026-12-23",
   "patched_from_quote": 0,
   "added_by_second_request": 0,
@@ -40,14 +40,14 @@
   "session": "2026-12-23",
   "source": "chart",
   "last_close_day": "2026-12-23",
-  "checked_utc": "2026-12-24 11:50"
+  "checked_utc": "2026-12-24 12:22"
  },
  "recent_bars": {
   "ok": true,
   "asked": 534,
   "got": 534,
   "errors": [],
-  "seconds": 32,
+  "seconds": 50,
   "last_bar": "2026-12-23"
  },
  "quotes": {
@@ -56,17 +56,17 @@
   "got": 518,
   "tries": 1,
   "errors": [],
-  "seconds": 6
+  "seconds": 7
  },
  "statements": {
   "ok": true,
-  "asked": 52,
-  "got": 52,
+  "asked": 61,
+  "got": 61,
   "failed": [],
   "failed_count": 0,
   "retried": 0,
   "stopped_early": null,
-  "seconds": 57
+  "seconds": 92
  },
  "estimates": {
   "ok": true,
@@ -76,17 +76,17 @@
   "failed_count": 0,
   "retried": 0,
   "stopped_early": null,
-  "seconds": 206
+  "seconds": 283
  },
  "cash_flow_checks": {
   "ok": true,
-  "asked": 172,
-  "got": 172,
+  "asked": 166,
+  "got": 166,
   "failed": [],
   "failed_count": 0,
   "retried": 0,
   "stopped_early": null,
-  "seconds": 108
+  "seconds": 129
  },
  "events": {
   "ok": true,
@@ -96,7 +96,7 @@
   "failed_count": 0,
   "retried": 0,
   "stopped_early": null,
-  "seconds": 37
+  "seconds": 50
  },
  "build": {
   "no_facts": [],
@@ -136,20 +136,29 @@
    "ROST",
    "SO",
    "SRE",
+   "TRI",
    "WMB"
   ],
   "crashed": [],
   "not_supplemented": [
    "ABNB：没有更新的一期，也没有补上缺少的数字",
+   "ADBE：没有更新的一期，也没有补上缺少的数字",
    "APP：没有更新的一期，也没有补上缺少的数字",
+   "CCL：没有更新的一期，也没有补上缺少的数字",
    "CI：没有更新的一期，也没有补上缺少的数字",
    "COIN：没有更新的一期，也没有补上缺少的数字",
    "COP：没有更新的一期，也没有补上缺少的数字",
+   "CTAS：没有更新的一期，也没有补上缺少的数字",
    "DOC：没有更新的一期，也没有补上缺少的数字",
+   "DRI：没有更新的一期，也没有补上缺少的数字",
    "FCX：没有更新的一期，也没有补上缺少的数字",
+   "FDS：没有更新的一期，也没有补上缺少的数字",
    "FER：没有更新的一期，也没有补上缺少的数字",
    "HIG：没有更新的一期，也没有补上缺少的数字",
+   "JBL：没有更新的一期，也没有补上缺少的数字",
+   "LEN：没有更新的一期，也没有补上缺少的数字",
    "MSTR：没有更新的一期，也没有补上缺少的数字",
+   "NKE：没有更新的一期，也没有补上缺少的数字",
    "PDD：没有更新的一期，也没有补上缺少的数字",
    "PSX：没有更新的一期，也没有补上缺少的数字",
    "ROIV：没有更新的一期，也没有补上缺少的数字",
@@ -181,7 +190,6 @@
    "DRI",
    "DTE",
    "DUK",
-   "DVN",
    "DXCM",
    "EOG",
    "ES",
@@ -210,6 +218,7 @@
    "SRE",
    "TKO",
    "TPL",
+   "TRI",
    "URI",
    "VLO",
    "VMRK",
@@ -226,6 +235,7 @@
    "HAS",
    "HSY",
    "INTU",
+   "KDP",
    "LH",
    "LHX",
    "LUV",
@@ -233,18 +243,31 @@
    "ORCL",
    "PM",
    "PYPL",
+   "REGN",
    "SNDK",
    "TER",
    "TKO",
+   "TPL",
    "TSCO",
    "VLTO"
   ],
   "capex_missing": [
    "ABNB：季度表没有资本开支一行（2026-09-30、2026-06-30；相近的行：Purchase Of Investment）；年度表 2/5 列有数（2025-12-31、2024-12-31）；滚动表没有资本开支一行（2026-09-30；相近的行：Purchase Of Investment）",
    "COIN：季度表没有资本开支一行（2026-09-30、2026-06-30；相近的行：Purchase Of Investment、Purchase Of Business）；年度表 3/5 列有数（2025-12-31、2024-12-31）；滚动表没有资本开支一行（2026-09-30；相近的行：Purchase Of Investment、Purchase Of Business）",
-   "FER：季度表无；年度表 4/5 列有数（2025-12-31、2024-12-31）；滚动表 1/1 列有数（2025-06-30）",
-   "PDD：季度表没有资本开支一行（2026-09-30、2026-06-30；相近的行：无）；年度表 4/5 列有数（2025-12-31、2024-12-31）；滚动表没有资本开支一行（2026-09-30；相近的行：无）",
    "VEEV：季度表没有资本开支一行（2026-07-31、2026-04-30；相近的行：Purchase Of Investment、Purchase Of Business）；年度表没有资本开支一行（2026-01-31、2025-01-31；相近的行：Purchase Of Investment、Purchase Of Business）；滚动表没有资本开支一行（2026-07-31；相近的行：Purchase Of Investment）"
+  ],
+  "results_ahead": [
+   "ADBE",
+   "CCL",
+   "CTAS",
+   "DRI",
+   "FDS",
+   "FER",
+   "JBL",
+   "LEN",
+   "NKE",
+   "PDD",
+   "VMRK"
   ]
  },
  "coverage": {
@@ -253,13 +276,13 @@
   "estimates_used": 508,
   "with_consensus": 508,
   "with_deep_data": 90,
-  "stale_filers": 52,
-  "supplemented": 33,
+  "stale_filers": 61,
+  "supplemented": 34,
   "capex_from_source": 54
  },
- "finished_utc": "2026-12-24 11:58",
- "seconds": 760,
+ "finished_utc": "2026-12-24 12:34",
+ "seconds": 982,
  "as_of": "2026-12-23",
- "document_mb": 3.31,
+ "document_mb": 3.39,
  "stale_price_count": 0
 }
