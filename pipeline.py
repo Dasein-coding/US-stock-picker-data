@@ -15,7 +15,7 @@ import normalize as N
 import scoring as S
 import technicals as T
 
-ENGINE_VERSION = "4.0"
+ENGINE_VERSION = "4.1"
 
 
 def month_ends(df):
@@ -88,6 +88,30 @@ def better(new, old, need=("net_income", "cfo", "revenue", "capex")):
     return verdict(new, old, need)[0]
 
 
+def capex_tables(raw):
+    """What the quote source's cash flow tables hold on capital spending, in a few words - for
+    the status page, when a company has no capital spending figure from either source."""
+    out = []
+    try:
+        for name, short in (("quarterly_cashflow", "季度"), ("cashflow", "年度"), ("ttm_cashflow", "滚动")):
+            table = raw.get(name)
+            if not isinstance(table, dict):
+                out.append("%s表无" % short)
+                continue
+            labels = [str(x) for x in table.get("index") or []]
+            cols = [str(c)[:10] for c in (table.get("columns") or [])[:2]]
+            if "Capital Expenditure" in labels:
+                row = (table.get("data") or [])[labels.index("Capital Expenditure")]
+                filled = sum(1 for v in row if v is not None and v == v)
+                out.append("%s表 %d/%d 列有数（%s）" % (short, filled, len(row), "、".join(cols)))
+            else:
+                near = [x for x in labels if "PPE" in x or "Capital Exp" in x or "Purchase Of" in x][:3]
+                out.append("%s表没有资本开支一行（%s；相近的行：%s）" % (short, "、".join(cols), "、".join(near) or "无"))
+    except Exception as exc:
+        out.append("%s: %s" % (type(exc).__name__, str(exc)[:60]))
+    return "；".join(out)
+
+
 def build(universe, facts_by_symbol, subs_by_symbol, frames, quotes, ests, today,
           monthly=None, splits=None, statements=None, log=print):
     """One record per universe member.
@@ -105,7 +129,7 @@ def build(universe, facts_by_symbol, subs_by_symbol, frames, quotes, ests, today
     monthly, splits, statements = monthly or {}, splits or {}, statements or {}
     bench = frames.get("SPY")
     recs, stats = [], {"no_facts": [], "no_prices": [], "supplemented": [], "crashed": [],
-                       "not_supplemented": [], "capex_from_source": [], "repaired": []}
+                       "not_supplemented": [], "capex_from_source": [], "repaired": [], "capex_missing": []}
     for m in universe:
         sym, ysym = m["symbol"], m.get("yahoo") or m["symbol"].replace(".", "-")
         quote = quotes.get(ysym) or {}
@@ -174,6 +198,8 @@ def build(universe, facts_by_symbol, subs_by_symbol, frames, quotes, ests, today
                             stats["not_supplemented"].append("%s：%s" % (sym, why))
                 rec["fund"] = fund
                 if "error" not in fund:
+                    if raw and rec["template"] == "general" and (fund.get("ttm") or {}).get("capex") is None:
+                        stats["capex_missing"].append("%s：%s" % (sym, capex_tables(raw)))
                     if fund.get("capex_how") in ("quote", "quote_higher"):
                         stats["capex_from_source"].append(sym)
                     if fund.get("period_repairs"):
@@ -395,6 +421,11 @@ def export(r, spark=None):
             "gap_filled": bool(f.get("gap_filled")), "capex_source": f.get("capex_source"), "shares": mm(f.get("shares"))}
     if f.get("capex_how") == "quote_higher":
         fund["capex_how"] = "quote_higher"
+    listed = (r.get("quote") or {}).get("shares_listed")
+    if listed:                                       # several share classes: `shares` covers all of them
+        fund["shares_listed"] = mm(listed)
+    if f.get("latest_source") == "quote" and f.get("sec_latest_end"):
+        fund["sec_period"] = f["sec_latest_end"]
     for k in ("ttm_as_of", "ttm_from_source", "period_repairs"):
         if f.get(k):
             fund[k] = f[k]

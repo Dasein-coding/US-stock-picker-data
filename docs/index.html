@@ -370,6 +370,7 @@ function statusNotes(st) {
   if (isN(c.capex_from_source) && c.capex_from_source) out.push("资本开支按行情源口径（高于或补足财报标签）的公司 " + c.capex_from_source + " 家");
   if ((b.repaired || []).length) out.push("财报数据中期间标错、已校正的公司：" + b.repaired.slice(0, 20).join("、"));
   if ((b.not_supplemented || []).length) out.push("SEC 数据滞后、且未能用行情源补上的公司：" + b.not_supplemented.slice(0, 15).join("；"));
+  if ((b.capex_missing || []).length) out.push("两个来源都没有取到资本开支的公司（不通过“关键财务数据”）：" + b.capex_missing.slice(0, 8).join(" ｜ "));
   return out.length ? `<ul class="pts">${out.map(x => `<li>${esc(x)}</li>`).join("")}</ul>` : "";
 }
 function viewStatus() {
@@ -387,7 +388,8 @@ function viewStatus() {
     ${statusNotes(st)}</div>
   <div class="box"><h2>筛选方法</h2>
     <ul class="pts"><li>质量门槛（硬性）：一般企业看 ROIC（5年中位数不低于 ${pct(g.roic_5y_min, 0)} 或不低于行业中位数）、净负债/EBITDA 不高于 ${g.net_debt_to_ebitda_max} 倍、利息覆盖不低于 ${g.interest_coverage_min} 倍、近5年至少 ${g.fcf_positive_years_min} 年自由现金流为正、F-score 不低于 ${g.piotroski_min}、M-score 低于 ${g.beneish_max}；银行、保险、公用事业各用自己的指标，房地产信托按经营现金流口径看杠杆和利息覆盖（账面利润含出售物业的收益）。</li>
-    <li>数据核对：近十二个月 EPS 与行情源的数字相差超过 ${pct(g.eps_check_tolerance, 0)}（且超过 ${g.eps_check_dollars ?? "—"} 美元）的公司不通过门槛，需先对照财报查明原因（数据有误、所含季度不同，或利润含一次性项目）。</li>
+    <li>数据核对：近十二个月 EPS 与行情源的数字相差超过 ${pct(g.eps_check_tolerance, 0)}（且超过 ${g.eps_check_dollars ?? "—"} 美元）的公司不通过门槛，需先对照财报查明原因（数据有误、所含季度不同，或利润含一次性项目）。同时核对市值口径：按“市值/净利润”和按“股价/每股收益”算出的市盈率应当一致，前者明显偏低（相差超过 ${pct(g.eps_check_tolerance, 0)}）说明市值所用的股数不全或利润口径不同，同样不通过。</li>
+    <li>股数与市值：有多类股份的公司（如只有一类股份上市），市值和每股估值按全部股份计算，取自行情源的公司总市值。</li>
     <li>自由现金流 = 经营现金流 − 资本开支。资本开支包含公司单列的软件开发、软件购置和经常性的无形资产购置；对通过门槛的公司，再与行情源现金流量表核对，取较大的数字。</li>
     <li>估值：与自身十年历史比（分位不高于 ${pct(cfg.valuation.hist_cheap_pct, 0)}）或情景估值空间不低于 ${pct(cfg.valuation.min_margin_of_safety, 0)}，并与同行业比较；盈利随周期大幅波动的公司改用收入和净资产口径。分析师对未来12个月的 EPS 预期明显低于近十二个月 EPS 时（低 ${pct(1 - cfg.valuation.forward_cap, 0)} 以上），市盈率分位和情景估值按预期盈利计算，避免把一次性收益当成便宜。</li>
     <li>暂时性：把近3个月的股价变动拆成“盈利预期变动”和“估值倍数变动”，再看预期修正方向、最新季度经营数据、是个股下跌还是行业一起跌。未来12个月 EPS 预期90天内下调超过 ${pct(-cfg.temporary.max_eps_cut_90d, 0)} 直接否决。</li>
@@ -429,7 +431,7 @@ function detail(s) {
   if (tp.parts) h += `<div class="box"><h2>下跌是暂时的吗（${sc(tp.score)} 分）</h2>${kv([["近3个月股价", spct(tp.price_chg_3m)], ["未来12个月EPS预期（90天）", spct(tp.eps_chg_90d)], ["估值倍数变动", spct(tp.multiple_chg_3m)], ["分析师预期数据", tp.estimates ? "有" : "无"]])}${list(th.temporary)}${(tp.red_flags || []).length ? `<div class="risk">${tp.red_flags.map(x => `<p class="stop">${esc(x)}</p>`).join("")}</div>` : ""}</div>`;
   if (e.available || isN(e.pe_fwd)) h += `<div class="box"><h2>分析师预期</h2>${kv([["未来12个月 EPS", num(e.eps_ntm)], ["30天变动", spct(e.eps_chg_30d)], ["90天变动", spct(e.eps_chg_90d)], ["近30天上调 / 下调", (e.rev_up_30d ?? "—") + " / " + (e.rev_down_30d ?? "—")], ["本财年 EPS 增速", pct(e.eps_growth_fy1)], ["下财年 EPS 增速", pct(e.eps_growth_fy2)], ["下财年收入增速", pct(e.rev_growth_fy2)], ["分析师人数", isN(e.analysts) ? e.analysts.toFixed(0) : "—"], ["目标价均值", num(e.target_mean)], ["下次财报", esc(e.next_earnings || "—") + (e.next_earnings_estimated ? "（预估）" : "")]])}
     ${(e.surprises || []).length ? `<p class="note">近几个季度 EPS 相对预期：${e.surprises.map(x => `${esc(x.quarter)} ${spct(x.surprise)}`).join("，")}</p>` : ""}</div>`;
-  h += `<div class="box"><h2>财务（最新财报期 ${esc(f.period || "—")}${f.source === "quote" ? "，最新一季来自行情源" : ""}）</h2>
+  h += `<div class="box"><h2>财务（最新财报期 ${esc(f.period || "—")}${f.source === "quote" ? (f.sec_period && f.sec_period < f.period ? "，SEC 数据到 " + esc(f.sec_period) + "，其后各季来自行情源" : "，最新一季来自行情源") : ""}）</h2>
     ${kv([["收入（近12个月，美元）", yi(ttm.revenue)], ["营业利润", yi(ttm.ebit)], ["净利润", yi(ttm.net_income)], ["自由现金流", yi(ttm.fcf)], ["稀释 EPS", num(ttm.eps)], ["营业利润率", pct(m.operating_margin)], ["自由现金流率", pct(m.fcf_margin)], ["ROIC", pct(m.roic)], ["ROIC 5年中位数", pct(m.roic_5y_median)], ["ROE", pct(m.roe)], ["净负债/EBITDA", hl.net_cash ? "净现金" : mult(hl.net_debt_to_ebitda)], ["利息覆盖", mult(hl.interest_coverage)], ["有息负债", yi(hl.debt)], ["现金", yi(hl.cash)], ["收入5年复合增速", pct(g.revenue_cagr_5y)], ["EPS 5年复合增速", pct(g.eps_cagr_5y)], ["最新季度收入同比", spct(g.revenue_yoy_latest_q)], ["最新季度EPS同比", spct(g.eps_yoy_latest_q)], ["F-score", num(q.piotroski_f, 1)], ["M-score", num(q.beneish_m)], ["Z-score", num(q.altman_z)]])}`;
   if ((s.annual || []).length) h += `<div class="tbl-wrap"><table><thead><tr><th>财年截止</th><th class="n">收入</th><th class="n">营业利润</th><th class="n">净利润</th><th class="n">EPS</th><th class="n">自由现金流</th><th class="n">稀释股本(百万)</th></tr></thead><tbody>${s.annual.map(y => `<tr><td class="n" style="text-align:left">${esc(y.fy)}</td><td class="n">${yi(y.rev)}</td><td class="n">${yi(y.op)}</td><td class="n">${yi(y.ni)}</td><td class="n">${num(y.eps)}</td><td class="n">${yi(y.fcf)}</td><td class="n">${isN(y.sh) ? y.sh.toFixed(0) : "—"}</td></tr>`).join("")}</tbody></table></div><p class="note">金额单位：美元。</p>`;
   h += `</div>`;

@@ -233,6 +233,70 @@ def chk(name, ok, value, rule, hard=True):
     return {"name": name, "ok": ok, "value": value, "rule": rule, "hard": hard}
 
 
+def data_check(rec, g):
+    """The gate check "数据核对": the same figures from a second source and on a second basis.
+
+    1. Trailing EPS, filings against the quote source.  A large gap means a figure in the
+       filings data is wrong, the two cover different quarters, or the reported profit holds
+       a one-off (a gain on the sale of a business) - in each case the earnings-based
+       measures cannot be relied on without a look at the report.
+    2. Market value over total profit against price over profit per share.  The two are the
+       same ratio; where they part, the share count behind the market value and the profit
+       figures do not belong together.  A count that leaves out a share class makes the
+       company look cheaper than it is and fails; shares issued in a merger that the
+       trailing profit does not hold yet make it look dearer and are only pointed out.
+       Where the filings have no single EPS figure (companies that report it by share
+       class), the quote source's EPS takes that side and the comparison is the check of
+       the profit figure itself, so it fails in both directions.
+
+    Passing needs a comparison with the second source; without one the result is "no data"."""
+    fund, t = rec["fund"], rec["fund"]["ttm"]
+    tol, usd = g["eps_check_tolerance"], g["eps_check_dollars"]
+    ours, theirs = num(t.get("eps")), num((rec.get("quote") or {}).get("eps_ttm"))
+    rule = "两个来源的每股收益相差不超过 %s 或 %.2f 美元；按市值/净利润与按股价/每股收益算出的市盈率相差不超过 %s" % (
+        fp(tol, 0), usd, fp(tol, 0))
+    parts, results, compared = [], [], False
+    if ours is not None and theirs is not None:
+        gap = abs(ours - theirs)
+        ok = gap <= max(usd, tol * max(abs(ours), abs(theirs)))
+        results.append(ok)
+        compared = True
+        parts.append("近十二个月 EPS：财报数据 %s，行情源 %s%s" % (
+            fnum(ours), fnum(theirs), "" if ok else "，相差过大（数据有误、两边所含季度不同，或利润含一次性项目）"))
+    elif ours is not None:
+        parts.append("行情源没有近十二个月 EPS")
+    elif theirs is not None:
+        parts.append("财报数据没有单一口径的每股收益（多为按股份类别分别披露），改用行情源的 EPS %s 核对利润总额" % fnum(theirs))
+    else:
+        parts.append("两个来源都没有近十二个月 EPS")
+
+    per = ours if ours is not None else theirs
+    ni, price = num(t.get("net_income")), num(rec.get("price"))
+    mc = num((fund.get("valuation") or {}).get("market_cap"))
+    if per is not None and per >= usd and ni is not None and ni > 0 and mc and price:
+        whole, each = mc / ni, price / per
+        ratio = whole / each
+        both_ways = ours is None
+        if ratio < 1.0 - tol:
+            results.append(False)
+            parts.append("市值口径不符：市值/净利润 %s，股价/每股收益 %s（市值所用的股数没有包含全部股份，或净利润与每股收益口径不同）" % (
+                fx(whole), fx(each)))
+        elif ratio > 1.0 / (1.0 - tol):
+            results.append(not both_ways)
+            parts.append("市值/净利润 %s 高于股价/每股收益 %s：%s" % (
+                fx(whole), fx(each), "两边的利润数字不符" if both_ways else "股数多于利润对应的股数（并购换股或增发后，近十二个月利润尚未完整反映）"))
+        else:
+            results.append(True)
+            parts.append("市值口径相符（市盈率 %s / %s）" % (fx(whole), fx(each)))
+        compared = compared or both_ways
+    text = "；".join(parts)
+    if False in results:
+        return chk("数据核对", False, text, rule)
+    if compared:
+        return chk("数据核对", True, text, rule)
+    return chk("数据核对", None, text + "，未能与第二个来源核对", rule, hard=False)
+
+
 def gate(rec, sector_roic_median, cfg):
     """Hard rules a company must pass before it can be recommended.
 
@@ -274,19 +338,7 @@ def gate(rec, sector_roic_median, cfg):
         checks.append(chk("口径一致性", gap <= 0.10, "年内累计收入与各季度之和相差 %s：公司重述过财务口径（分拆或出售业务）" % fp(gap),
                           "相差不超过 10%；超过时近十二个月数字混有新旧口径，不可靠"))
 
-    # the same figure from a second source: trailing EPS of the quote source.  A large gap means
-    # a figure in the filings data is wrong, the two cover different quarters, or the reported
-    # profit holds a one-off (a gain on the sale of a business) - in each case the earnings-
-    # based measures cannot be relied on without a look at the report
-    ours, theirs = num(t.get("eps")), num((rec.get("quote") or {}).get("eps_ttm"))
-    if ours is not None and theirs is not None:
-        gap = abs(ours - theirs)
-        ok = gap <= max(g["eps_check_dollars"], g["eps_check_tolerance"] * max(abs(ours), abs(theirs)))
-        checks.append(chk("数据核对", ok, "近十二个月 EPS：财报数据 %s，行情源 %s%s" % (
-            fnum(ours), fnum(theirs), "" if ok else "，相差过大（数据有误、两边所含季度不同，或利润含一次性项目）"),
-            "两个来源相差不超过 %s 或 %.2f 美元" % (fp(g["eps_check_tolerance"], 0), g["eps_check_dollars"])))
-    else:
-        checks.append(chk("数据核对", None, "行情源没有近十二个月 EPS，未能核对", "两个来源的近十二个月 EPS 大致相符", hard=False))
+    checks.append(data_check(rec, g))
 
     if tmpl == "general":
         roic5, roic = m.get("roic_5y_median"), m.get("roic")
@@ -466,6 +518,13 @@ def is_cyclical(rec, cfg):
                 or (sd is not None and sd > cfg["model"]["cyclical_margin_stdev"]))
 
 
+def trailing_eps(rec):
+    """Trailing EPS: the filings' figure, else the quote source's (companies that report EPS by
+    share class have no single figure in the filings data)."""
+    own = num(rec["fund"]["ttm"].get("eps"))
+    return own if own is not None else num((rec.get("quote") or {}).get("eps_ttm"))
+
+
 def forward_cap(rec, view, cfg):
     """Expected EPS of the next twelve months when it is clearly below the trailing EPS (and at
     least three analysts stand behind it), else None.
@@ -473,7 +532,7 @@ def forward_cap(rec, view, cfg):
     Trailing earnings then hold something that is not expected to repeat - a gain on a sale, a
     tax item, a peak year - and a price / trailing earnings ratio would call the stock cheap
     for that reason alone.  The valuation uses the lower figure."""
-    ttm, fwd = num(rec["fund"]["ttm"].get("eps")), num(view.get("eps_ntm"))
+    ttm, fwd = trailing_eps(rec), num(view.get("eps_ntm"))
     if ttm is None or fwd is None or ttm <= 0 or fwd <= 0 or view.get("thin") or not view.get("analysts"):
         return None
     return fwd if fwd < cfg["valuation"]["forward_cap"] * ttm else None
@@ -1053,6 +1112,9 @@ def thesis(r, cfg):
                   % (how, fnum(fair["bear"]), fnum(fair["base"]), fnum(fair["bull"]), fp(fair["mos"], 0)))
     if view.get("target_mean"):
         va.append("分析师目标价均值 %s 美元（较现价 %s），仅作参照" % (fnum(view["target_mean"]), fp(view.get("target_upside"), 0)))
+    whole, listed = num((r.get("quote") or {}).get("shares")), num((r.get("quote") or {}).get("shares_listed"))
+    if whole and listed and whole > 1.02 * listed:
+        va.append("公司有多类股份（或可转换的合伙单位）：市值和每股估值按全部 %.2f 亿股计算，上市交易的这一类为 %.2f 亿股" % (whole / 1e8, listed / 1e8))
 
     ti = out["timing"]
     ti.extend(t.get("setup_notes") or [])
@@ -1093,13 +1155,15 @@ def thesis(r, cfg):
     cap = r.get("forward_cap")
     if cap:
         rk.append("未来12个月 EPS 预期 %s 明显低于近十二个月 EPS %s：近十二个月利润可能含一次性收益或处在高位，市盈率分位和情景估值改按预期盈利计算"
-                  % (fnum(cap), fnum(f["ttm"].get("eps"))))
+                  % (fnum(cap), fnum(trailing_eps(r))))
     q_rev, own_rev = num((r.get("quote") or {}).get("total_revenue")), num(f["ttm"].get("revenue"))
     if q_rev and own_rev and f.get("revenue_source") == "sec" and not 0.75 <= own_rev / q_rev <= 1.33:
         rk.append("近十二个月收入与行情源相差较大（财报数据 %s，行情源 %s 美元），多为总额与净额、是否含税的口径差别，收入类比率仅供参考"
                   % (yi(own_rev), yi(q_rev)))
     if f.get("period_repairs"):
         rk.append("财报数据里有期间标错的数字（如把全年数标在第四季度上），已按年度数和累计数校正")
+    if f.get("latest_source") == "quote" and f.get("sec_latest_end") and f["sec_latest_end"] < str(f.get("latest_period_end") or ""):
+        rk.append("SEC 的结构化数据只到 %s，其后各季的数字取自行情源的财报数据，细节请对照公司的季报（10-Q）" % f["sec_latest_end"])
     if f.get("gap_filled"):
         rk.append("近一年有一期财报没有进入 SEC 的结构化数据，那一季的数字取自行情源；按年度计算的指标可能停留在更早的财年")
     if h.get("debt_source") == "xbrl" and h.get("xbrl_debt_agrees") is False:

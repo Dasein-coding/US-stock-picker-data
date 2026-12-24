@@ -31,7 +31,8 @@ import scoring as S
 import sources as SRC
 
 SLOW_QUOTE_KEYS = ("total_debt", "total_cash", "total_revenue", "beta", "sector_y", "industry_y", "target_mean",
-                   "analysts", "rating_mean", "short_pct", "fin_currency", "name", "eps_ttm", "eps_fwd", "shares")
+                   "analysts", "rating_mean", "short_pct", "fin_currency", "name", "eps_ttm", "eps_fwd", "shares",
+                   "shares_basis", "shares_listed")
 DEEP_EST_KEYS = ("surprises", "actions", "insider_buys", "insider_sales_count", "last_earnings", "next_earnings",
                  "next_earnings_estimated")
 CACHE_DAYS = 7                 # quote details and estimates of an earlier run may stand in this long
@@ -90,6 +91,39 @@ def cache_merge(entry, new, today, days_of):
     if behind:
         out["_old"] = behind
     return out
+
+
+SHARE_KEYS = ("shares", "shares_basis", "shares_listed")
+
+
+def fresh(have, new):
+    """`new`, ready to be laid over `have` with update().
+
+    The share count travels with the two fields that describe it (what it covers, the count
+    of the listed class), so a newer count never keeps the description of an older one.  And
+    an answer that holds the listed class alone does not replace a count of all classes: when
+    `have` knows both counts and the new one is just the listed count again, the count of all
+    classes stays."""
+    count = new.get("shares")
+    if not count:
+        return new
+    whole, listed = have.get("shares"), have.get("shares_listed")
+    if (whole and listed and have.get("shares_basis") == "all" and not new.get("shares_listed")
+            and whole > 1.05 * count and abs(count / listed - 1.0) <= 0.05):
+        return {k: v for k, v in new.items() if k not in SHARE_KEYS}
+    for k in SHARE_KEYS[1:]:
+        if k not in new:
+            have.pop(k, None)
+    return new
+
+
+def settle_shares(quote):
+    """Drop a share count of unknown coverage: one cached before the listed share class and the
+    whole company were told apart (for Dell or Alphabet it holds less than half the shares).
+    The filings' count then stands in until the quote source answers again."""
+    if quote.get("shares") and not quote.get("shares_basis"):
+        quote.pop("shares")
+    return quote
 
 
 def log(msg):
@@ -443,8 +477,9 @@ def run(provider, out_dir, today, config, notice=None):
         for sym in symbols:
             q = {k: v for k, v in cache_view(c_quotes.get(sym), today, quote_days).items() if k in SLOW_QUOTE_KEYS}
             if sym in info_today:
-                q.update({k: v for k, v in info_today[sym].items() if k in SLOW_QUOTE_KEYS or k not in q})
-            q.update(batch.get(sym) or {})
+                q.update(fresh(q, {k: v for k, v in info_today[sym].items() if k in SLOW_QUOTE_KEYS or k not in q}))
+            q.update(fresh(q, batch.get(sym) or {}))
+            settle_shares(q)
             if q:
                 out[sym] = q
         return out
@@ -617,8 +652,11 @@ def run(provider, out_dir, today, config, notice=None):
     new_quotes, new_ests = {}, {}
     for sym in symbols:
         got = dict(info_today.get(sym) or {})
-        got.update(batch.get(sym) or {})
-        entry = cache_merge(c_quotes.get(sym), {k: got[k] for k in SLOW_QUOTE_KEYS if k in got}, today, quote_days)
+        got.update(fresh(got, batch.get(sym) or {}))
+        before = c_quotes.get(sym)
+        if got.get("shares") and isinstance(before, dict):       # a new count replaces its description too
+            before = {k: v for k, v in before.items() if k not in ("shares_basis", "shares_listed")}
+        entry = cache_merge(before, {k: got[k] for k in SLOW_QUOTE_KEYS if k in got}, today, quote_days)
         if entry:
             new_quotes[sym] = entry
         entry = cache_merge(c_ests.get(sym), est_today.get(sym), today, est_days)

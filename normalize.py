@@ -101,19 +101,58 @@ def day(value):
     return s
 
 
+def whole_share_count(listed, implied, cap, price, other_prices=()):
+    """The share count behind a company's whole market value -> (count, basis).
+
+    The quote source's plain count holds the listed share class alone - Dell's class C
+    without the classes A and B, Alphabet's class A, Hershey's common stock without class B -
+    while its market value and its "implied" count cover every class.  Market value worked
+    out from the plain count would be too small for these companies (by half for Dell), and
+    every ratio built on it too cheap.
+
+    listed        sharesOutstanding             implied   impliedSharesOutstanding
+    cap           the source's market value     price     the regular-session price
+    other_prices  prices the market value may stand on instead (after hours, the day before):
+                  when one of them explains it with the plain count, there is one class only
+    basis         "all": checked against the whole company's value; "listed": nothing to check
+                  the plain count against."""
+    ok = lambda x: x is not None and x > 0                                                 # noqa: E731
+    by_value = cap / price if ok(cap) and ok(price) else None
+    if not ok(listed):
+        whole = implied if ok(implied) else by_value
+        return (whole, "all") if ok(whole) else (None, None)
+    if not ok(implied) and by_value is None:
+        return listed, "listed"
+    # the explicit count first; the value-based one needs a wider margin (a market value and a
+    # price taken a moment apart differ slightly), and neither may be absurdly large
+    if ok(implied) and 1.02 * listed < implied <= 25.0 * listed:
+        return implied, "all"
+    if by_value is not None and 1.05 * listed < by_value <= 25.0 * listed:
+        if any(ok(p) and abs(cap / p / listed - 1.0) <= 0.02 for p in other_prices):
+            return listed, "all"
+        return by_value, "all"
+    absurd = any(x is not None and x > 25.0 * listed for x in (implied, by_value))
+    return listed, "listed" if absurd else "all"
+
+
 def normalise_quote(info, today=None):
     """Selected quote fields under stable names."""
     if not isinstance(info, dict) or not info:
         return {}
     g = info.get
     today = today or dt.date.today()
+    price = num(g("regularMarketPrice")) or num(g("currentPrice"))
+    listed = num(g("sharesOutstanding"))
+    shares, basis = whole_share_count(listed, num(g("impliedSharesOutstanding")), num(g("marketCap")), price,
+                                      [num(g(k)) for k in ("postMarketPrice", "preMarketPrice", "regularMarketPreviousClose")])
     q = {
-        "price": num(g("regularMarketPrice")) or num(g("currentPrice")),
+        "price": price,
         "date": day(g("regularMarketTime")),
         "open": num(g("regularMarketOpen")), "high": num(g("regularMarketDayHigh")),
         "low": num(g("regularMarketDayLow")), "volume": num(g("regularMarketVolume")),
         "prev_close": num(g("regularMarketPreviousClose")),
-        "market_cap": num(g("marketCap")), "shares": num(g("sharesOutstanding")) or num(g("impliedSharesOutstanding")),
+        "market_cap": num(g("marketCap")), "shares": shares, "shares_basis": basis,
+        "shares_listed": listed if shares and listed and shares > 1.02 * listed else None,
         "eps_fwd": num(g("forwardEps")) or num(g("epsForward")), "eps_cy": num(g("epsCurrentYear")),
         "eps_ttm": num(g("trailingEps")) or num(g("epsTrailingTwelveMonths")),
         "name": g("longName") or g("shortName"), "currency": g("currency"), "fin_currency": g("financialCurrency"),

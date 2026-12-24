@@ -89,8 +89,13 @@ FLOW = {
     "noninterest_income": ["NoninterestIncome"],
 }
 PER_SHARE = {
+    # the continuing-operations figures come last: they only supply periods the plain tags lack
+    # (General Dynamics states its quarters under them and its years under the plain tag;
+    # Halliburton the other way round), so that a trailing year can be put together at all
     "eps_diluted": ["EarningsPerShareDiluted", "EarningsPerShareBasic",
-                    "ifrs-full:DilutedEarningsLossPerShare", "ifrs-full:BasicEarningsLossPerShare"],
+                    "ifrs-full:DilutedEarningsLossPerShare", "ifrs-full:BasicEarningsLossPerShare",
+                    "IncomeLossFromContinuingOperationsPerDilutedShare",
+                    "IncomeLossFromContinuingOperationsPerBasicShare"],
 }
 SHARE_FLOW = {
     "shares_diluted": ["WeightedAverageNumberOfDilutedSharesOutstanding",
@@ -1638,6 +1643,9 @@ def analyze(facts, price=None, shares_hint=None, today=None, overlay=None, split
     newest = [co.flow(n).tag.get(k, "") for n in ("net_income", "revenue") for k in co.flow(n).direct if k[1] == end]
     out["latest_source"] = "quote" if (newest and all(t.startswith("yq:") for t in newest)) \
         or co.cache.get("source_end") == end else "sec"
+    # how far the filings data itself reaches (later periods then come from the quote source)
+    own_ends = [k[1] for n in ("net_income", "revenue") for k in co.sec_periods(n)]
+    out["sec_latest_end"] = max(own_ends).isoformat() if own_ends else None
     # an earlier report missing from the filings data and taken from the quote source instead
     # trailing figures that exist only thanks to the quote source's statements: a report missing
     # in the middle of the filings data (the item is there in other recent periods), or a line
@@ -1699,6 +1707,11 @@ def analyze(facts, price=None, shares_hint=None, today=None, overlay=None, split
     sh_date, shares = co.latest_stock("shares_out")
     diluted = diluted_shares(co, end)
     if shares is None or (sh_date is not None and (end - sh_date).days > 200):
+        shares, sh_date = diluted, end
+    elif diluted and shares < 0.6 * diluted:
+        # the cover page of a company with several share classes gives one count per class and
+        # the data keeps one of them (Erie Indemnity: its 2,542 class B shares).  Buy-backs never
+        # take 40% of the shares within a quarter; the weighted count of the period stands in
         shares, sh_date = diluted, end
     out["shares_reported"] = shares
     out["shares_as_of"] = None if sh_date is None else sh_date.isoformat()
