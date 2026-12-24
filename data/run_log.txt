@@ -1,34 +1,34 @@
-[02:20:21] universe: 518 tickers (sp500 503, ndx 101, dow 30)
-[02:20:21] EDGAR: 515 companies, 0 tickers without a CIK, 2 with an earlier registrant
-[02:20:55] EDGAR progress: 100/515 (failed 0)
-[02:21:28] EDGAR progress: 200/515 (failed 0)
-[02:22:01] EDGAR progress: 300/515 (failed 0)
-[02:22:35] EDGAR progress: 400/515 (failed 0)
-[02:23:08] EDGAR progress: 500/515 (failed 0)
-[02:23:14] EDGAR done: 515/515 companies in 173s, 0 failed
-[02:23:17] prices chunk 0: 50/50 in 2.6s
-[02:23:22] prices chunk 1: 50/50 in 2.5s
-[02:23:28] prices chunk 2: 50/50 in 2.5s
-[02:23:33] prices chunk 3: 50/50 in 2.5s
-[02:23:39] prices chunk 4: 50/50 in 2.5s
-[02:23:45] prices chunk 5: 50/50 in 2.7s
-[02:23:50] prices chunk 6: 50/50 in 2.6s
-[02:23:56] prices chunk 7: 50/50 in 2.4s
-[02:24:01] prices chunk 8: 50/50 in 2.3s
-[02:24:06] prices chunk 9: 50/50 in 2.6s
-[02:24:12] prices chunk 10: 34/34 in 2.3s
-[02:24:15] prices: 534 of 534 symbols in 61s
-[02:24:21] batch quotes: 0 of 518 in 6.7s ['HTTPError: HTTP Error 401: ']
-[02:24:23] frames: 534 (latest session added from the quote for 0)
-[02:24:44] records: 518 | no SEC data 0 | no prices 1 | supplemented 0 | crashed 0
-[02:24:44] pass 1 done: 508 scored, 32 with a newer report than the SEC data, 27 with something missing in it
-[02:25:38] statements: 59 of 59 in 54s
-[02:26:01] records: 518 | no SEC data 0 | no prices 1 | supplemented 41 | crashed 0
-[02:26:06] estimates: 8 failures in a row, pausing 60s
-[02:27:10] estimates: 8 failures in a row, pausing 60s
-[02:31:36] estimates: 492 of 508 in 336s
-[02:31:37] latest session added from per-ticker quotes for 492 more symbols
-[02:32:15] events: 90 of 90 in 38s
-[02:32:37] records: 518 | no SEC data 0 | no prices 1 | supplemented 41 | crashed 0
-[02:32:37] stages: {'pick': 5, 'candidate': 18, 'tracked': 4, 'wait': 26, 'structural': 12, 'not_cheap': 176, 'gate_fail': 267, 'unsupported': 10} | picks: ['GDDY', 'PAYX', 'JKHY', 'HSY', 'DELL']
-[02:32:37] done in 737s: data date 2026-12-23, 5 picks, document 3.18 MB
+[05:11:48] universe: 518 tickers (sp500 503, ndx 101, dow 30)
+[05:11:48] EDGAR: 515 companies, 0 tickers without a CIK, 2 with an earlier registrant
+[05:12:21] EDGAR progress: 100/515 (failed 0)
+[05:12:55] EDGAR progress: 200/515 (failed 0)
+[05:13:28] EDGAR progress: 300/515 (failed 0)
+[05:14:01] EDGAR progress: 400/515 (failed 0)
+[05:14:35] EDGAR progress: 500/515 (failed 0)
+[05:14:40] EDGAR done: 515/515 companies in 173s, 0 failed
+[05:14:45] prices chunk 0: 50/50 in 4.6s
+[05:14:53] prices chunk 1: 50/50 in 4.4s
+[05:15:00] prices chunk 2: 50/50 in 4.3s
+[05:15:07] prices chunk 3: 50/50 in 4.3s
+[05:15:15] prices chunk 4: 50/50 in 4.5s
+[05:15:22] prices chunk 5: 50/50 in 4.5s
+[05:15:30] prices chunk 6: 50/50 in 4.4s
+[05:15:37] prices chunk 7: 50/50 in 4.5s
+[05:15:48] prices chunk 8: 50/50 in 7.7s
+[05:15:55] prices chunk 9: 50/50 in 4.0s
+[05:16:00] prices chunk 10: 34/34 in 2.3s
+[05:16:03] prices: 534 of 534 symbols in 82s
+[05:16:03] market: closed (latest session 2026-12-23, from the chart data)
+[05:16:50] recent bars: 534 of 534 symbols in 47s, latest 2026-12-23 
+[05:16:57] batch quotes: 518 of 518 in 6.8s 
+[05:16:58] frames: 534 | latest session added by the second request for 0, from the quote for 82
+[05:17:27] records: 518 | no SEC data 0 | no prices 1 | supplemented 0 (not 0) | capex from the quote source 0 | crashed 0
+[05:17:27] pass 1 done: 508 scored | 32 with a newer report than the SEC data | 20 with something missing in it
+[05:18:38] statements: 52 of 52 in 71s
+[05:19:10] records: 518 | no SEC data 0 | no prices 1 | supplemented 33 (not 19) | capex from the quote source 38 | crashed 0
+[05:23:53] estimates: 508 of 508 in 284s
+[05:26:00] cash flow statements: 172 of 172 in 127s
+[05:26:44] events: 90 of 90 in 44s
+[05:27:19] records: 518 | no SEC data 0 | no prices 1 | supplemented 33 (not 19) | capex from the quote source 54 | crashed 0
+[05:27:19] stages: {'pick': 5, 'candidate': 15, 'tracked': 3, 'wait': 31, 'structural': 11, 'not_cheap': 184, 'gate_fail': 259, 'unsupported': 10} | picks: ['GDDY', 'HSY', 'DELL', 'DUK', 'UNH']
+[05:27:19] done in 932s: data date 2026-12-23, 5 picks, document 3.28 MB
