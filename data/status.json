@@ -1,6 +1,6 @@
 {
- "started_utc": "2026-12-23 14:43",
- "today": "2026-12-23",
+ "started_utc": "2026-12-24 02:20",
+ "today": "2026-12-24",
  "universe": {
   "sp500": "Wikipedia，503 只",
   "ndx": "内置名单（纳斯达克官方权重表 2026-11-02），101 只",
@@ -17,7 +17,7 @@
   "unmapped": [],
   "merged_predecessors": 2,
   "stopped_early": null,
-  "seconds": 172
+  "seconds": 173
  },
  "prices": {
   "ok": true,
@@ -25,32 +25,55 @@
   "got": 534,
   "missing": [],
   "errors": [],
-  "seconds": 72,
-  "last_bar": "2026-12-23",
-  "patched_from_quote": 0
+  "seconds": 61,
+  "last_bar": "2026-12-22",
+  "patched_from_quote": 492
  },
  "quotes": {
-  "ok": true,
+  "ok": false,
   "asked": 518,
-  "got": 518,
-  "errors": [],
+  "got": 0,
+  "errors": [
+   "HTTPError: HTTP Error 401: ",
+   "HTTPError: HTTP Error 401: ",
+   "HTTPError: HTTP Error 401: ",
+   "HTTPError: HTTP Error 401: ",
+   "HTTPError: HTTP Error 401: "
+  ],
   "seconds": 7
  },
  "statements": {
   "ok": true,
-  "asked": 57,
-  "got": 57,
+  "asked": 59,
+  "got": 59,
   "failed": [],
   "stopped_early": null,
-  "seconds": 66
+  "seconds": 54
  },
  "estimates": {
   "ok": true,
   "asked": 508,
-  "got": 508,
-  "failed": [],
+  "got": 492,
+  "failed": [
+   "ACGL",
+   "IT",
+   "INTU",
+   "JKHY",
+   "PYPL",
+   "PAYX",
+   "AEE",
+   "FDS",
+   "UNH",
+   "RMD",
+   "ZTS",
+   "FRT",
+   "EG",
+   "SPG",
+   "OTIS",
+   "VICI"
+  ],
   "stopped_early": null,
-  "seconds": 272
+  "seconds": 336
  },
  "events": {
   "ok": true,
@@ -58,7 +81,7 @@
   "got": 90,
   "failed": [],
   "stopped_early": null,
-  "seconds": 51
+  "seconds": 38
  },
  "build": {
   "no_facts": [],
@@ -78,10 +101,8 @@
    "CMS",
    "CNP",
    "COP",
-   "D",
    "DAL",
    "DOW",
-   "DUK",
    "ESS",
    "EVRG",
    "EXC",
@@ -92,23 +113,25 @@
    "INCY",
    "KIM",
    "MAA",
+   "NBIS",
    "NEE",
    "PCG",
    "PEG",
-   "PLD"
+   "PLD",
+   "PPL"
   ],
   "crashed": []
  },
  "coverage": {
-  "quotes": 518,
+  "quotes": 508,
   "estimates_today": 508,
   "estimates_used": 508,
   "with_deep_data": 90,
-  "stale_filers": 57,
-  "supplemented": 42
+  "stale_filers": 59,
+  "supplemented": 41
  },
- "finished_utc": "2026-12-23 14:54",
- "seconds": 717,
+ "finished_utc": "2026-12-24 02:32",
+ "seconds": 736,
  "as_of": "2026-12-23",
- "document_mb": 3.21
+ "document_mb": 3.18
 }
