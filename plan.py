@@ -14,6 +14,8 @@ Output: a dict with
 The plan is a rule-based template.  It is decision support, not advice.
 """
 
+VERSION = "4.2"                 # the same in every file of one release (checked by run_daily.check_files)
+
 
 def r2(x):
     return None if x is None else round(float(x), 2)
@@ -172,14 +174,20 @@ def build_plan(t, fair=None, days_to_earnings=None):
     }
     if fair and fair.get("base"):
         base, bull = fair.get("base"), fair.get("bull")
-        if base > price * 1.03:
+        # a level to take profit at must lie clear of the whole entry plan: above the top of
+        # the highest tranche (the right-side add) and a tenth above the planned average cost.
+        # A scenario value closer than that is no target - the stock is then cheap against
+        # its own history rather than against this estimate, and the third rule below applies.
+        floor = max(max(e["zone"][1] for e in entries) * 1.05, avg_cost * 1.10)
+        first = base > floor
+        if first:
             risk["trim"].append({"pct_of_position": 33, "level": r2(base),
                                  "rule": "到达基准情景估值 %.2f（较现价 +%.0f%%）：减仓约三分之一"
                                          % (base, (base / price - 1) * 100)})
-        if bull and bull > max(base, price) * 1.05:
+        if bull and bull > floor and bull > base * 1.05:
             risk["trim"].append({"pct_of_position": 33, "level": r2(bull),
-                                 "rule": "到达乐观情景估值 %.2f（较现价 +%.0f%%）：再减仓约三分之一"
-                                         % (bull, (bull / price - 1) * 100)})
+                                 "rule": "到达乐观情景估值 %.2f（较现价 +%.0f%%）：%s减仓约三分之一"
+                                         % (bull, (bull / price - 1) * 100, "再" if first else "")})
     risk["trim"].append({"pct_of_position": 25, "level": None,
                          "rule": "估值回到自身历史 70% 分位以上，或周线 RSI 高于 75 且股价高出200日均线 25% 以上：减仓约四分之一"})
     risk["trail_rule"] = ("盈利超过 %.0f%% 后，把复核线上移到平均成本；之后以50日均线作为移动复核线"

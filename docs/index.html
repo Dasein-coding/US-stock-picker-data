@@ -157,16 +157,19 @@ th.sort[aria-sort="ascending"]::after{content:" ↑"}
 
 <script>
 "use strict";
+const PAGE_VERSION = "4.2";      // the release this page file belongs to (the run script reads this line)
 // ---------- formatting ----------
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const isN = v => typeof v === "number" && isFinite(v);
-const pct = (v, d = 1) => isN(v) ? (v * 100).toFixed(d) + "%" : "—";
-const spct = (v, d = 1) => isN(v) ? (v >= 0 ? "+" : "") + (v * 100).toFixed(d) + "%" : "—";
-const num = (v, d = 2) => isN(v) ? v.toFixed(d) : "—";
-const mult = (v, d = 1) => isN(v) ? v.toFixed(d) + "倍" : "—";
-const sc = v => isN(v) ? v.toFixed(0) : "—";
+// a number at d decimals; a value that rounds to zero is shown as 0, never as -0.0
+const fix = (v, d) => { const t = v.toFixed(d); return Number(t) === 0 ? (0).toFixed(d) : t; };
+const pct = (v, d = 1) => isN(v) ? fix(v * 100, d) + "%" : "—";
+const spct = (v, d = 1) => { if (!isN(v)) return "—"; const t = fix(v * 100, d); return (Number(t) > 0 ? "+" : "") + t + "%"; };
+const num = (v, d = 2) => isN(v) ? fix(v, d) : "—";
+const mult = (v, d = 1) => isN(v) ? fix(v, d) + "倍" : "—";
+const sc = v => isN(v) ? fix(v, 0) : "—";
 // money is stored in millions of dollars; show it in 亿 (100 million) or 万亿
-const yi = v => !isN(v) ? "—" : Math.abs(v) >= 1e6 ? (v / 1e6).toFixed(2) + "万亿" : Math.abs(v) >= 1e4 ? (v / 100).toFixed(0) + "亿" : (v / 100).toFixed(1) + "亿";
+const yi = v => !isN(v) ? "—" : Math.abs(v) >= 1e6 ? fix(v / 1e6, 2) + "万亿" : Math.abs(v) >= 1e4 ? fix(v / 100, 0) + "亿" : fix(v / 100, 1) + "亿";
 const cls = v => !isN(v) || v === 0 ? "" : v > 0 ? "up" : "down";
 
 // ---------- state ----------
@@ -370,12 +373,13 @@ function statusNotes(st) {
   if (isN(c.capex_from_source) && c.capex_from_source) out.push("资本开支按行情源口径（高于或补足财报标签）的公司 " + c.capex_from_source + " 家");
   if ((b.repaired || []).length) out.push("财报数据中期间标错、已校正的公司：" + b.repaired.slice(0, 20).join("、"));
   if ((b.not_supplemented || []).length) out.push("SEC 数据滞后、且未能用行情源补上的公司：" + b.not_supplemented.slice(0, 15).join("；"));
+  if ((b.results_ahead || []).length) out.push("已发布新一期业绩、但新财报还没有进入数据的公司（财务数字停留在上一期，当日不推荐）：" + b.results_ahead.slice(0, 30).join("、"));
   if ((b.capex_missing || []).length) out.push("两个来源都没有取到资本开支的公司（不通过“关键财务数据”）：" + b.capex_missing.slice(0, 8).join(" ｜ "));
   return out.length ? `<ul class="pts">${out.map(x => `<li>${esc(x)}</li>`).join("")}</ul>` : "";
 }
 function viewStatus() {
   const st = D.data_status || {}, cfg = D.config;
-  const lab = {universe: "成分股名单", edgar: "SEC 财务数据", prices: "日线行情", recent_bars: "最近几日行情（按日期再取一次）", quotes: "批量报价", quotes_retry: "批量报价（稍后再试）", chart_quotes: "单只行情（备用通道）", estimates: "分析师预期", events: "财报惊喜、评级、内部人交易", statements: "季报补充（SEC 数据滞后的公司）", cash_flow_checks: "资本开支核对（行情源现金流量表）"};
+  const lab = {universe: "成分股名单", edgar: "SEC 财务数据", prices: "日线行情", recent_bars: "最近几日行情（按日期再取一次）", quotes: "批量报价", quotes_retry: "批量报价（稍后再试）", chart_quotes: "单只行情（备用通道）", estimates: "分析师预期", events: "财报惊喜、评级、内部人交易", statements: "季报补充（已发新业绩或 SEC 数据滞后的公司）", cash_flow_checks: "资本开支核对（行情源现金流量表）"};
   const rows = Object.keys(lab).filter(k => st[k]).map(k => {
     const s = st[k], got = s.got ?? s.facts ?? s.total, asked = s.asked ?? s.companies;
     const extra = [s.sp500, s.ndx, s.dow, s.stopped_early && ("提前停止：" + s.stopped_early), s.error, s.last_bar && ("最新日线 " + s.last_bar), isN(s.added_by_second_request) && s.added_by_second_request ? ("再取一次补上最新一日 " + s.added_by_second_request + " 只") : "", isN(s.patched_from_quote) && s.patched_from_quote ? ("用报价补上最新一日 " + s.patched_from_quote + " 只") : "", s.live_bars_left_out ? ("盘中未走完的当日行情已剔除 " + s.live_bars_left_out + " 只") : "", s.behind_count ? ("仍缺 " + (s.session || "最新一日") + " 行情 " + s.behind_count + " 只") : "", s.retried ? ("重试 " + s.retried + " 只") : "", (s.failed && s.failed.length) ? ("失败 " + (s.failed_count || s.failed.length) + " 项，例如 " + s.failed.slice(0, 3).join("、")) : ""].filter(Boolean).join("；");
@@ -387,11 +391,16 @@ function viewStatus() {
     ${st.scoring_error_count ? `<p class="note" style="color:var(--warn)">有 ${st.scoring_error_count} 处计算出错并被跳过：${esc((st.scoring_errors || []).slice(0, 5).join("；"))}</p>` : ""}
     ${statusNotes(st)}</div>
   <div class="box"><h2>筛选方法</h2>
-    <ul class="pts"><li>质量门槛（硬性）：一般企业看 ROIC（5年中位数不低于 ${pct(g.roic_5y_min, 0)} 或不低于行业中位数）、净负债/EBITDA 不高于 ${g.net_debt_to_ebitda_max} 倍、利息覆盖不低于 ${g.interest_coverage_min} 倍、近5年至少 ${g.fcf_positive_years_min} 年自由现金流为正、F-score 不低于 ${g.piotroski_min}、M-score 低于 ${g.beneish_max}；银行、保险、公用事业各用自己的指标，房地产信托按经营现金流口径看杠杆和利息覆盖（账面利润含出售物业的收益）。</li>
-    <li>数据核对：近十二个月 EPS 与行情源的数字相差超过 ${pct(g.eps_check_tolerance, 0)}（且超过 ${g.eps_check_dollars ?? "—"} 美元）的公司不通过门槛，需先对照财报查明原因（数据有误、所含季度不同，或利润含一次性项目）。同时核对市值口径：按“市值/净利润”和按“股价/每股收益”算出的市盈率应当一致，前者明显偏低（相差超过 ${pct(g.eps_check_tolerance, 0)}）说明市值所用的股数不全或利润口径不同，同样不通过。</li>
-    <li>股数与市值：有多类股份的公司（如只有一类股份上市），市值和每股估值按全部股份计算，取自行情源的公司总市值。</li>
+    <ul class="pts"><li>质量门槛（硬性）：一般企业看 ROIC（5年中位数不低于 ${pct(g.roic_5y_min, 0)} 或不低于行业中位数）、净负债/EBITDA 不高于 ${g.net_debt_to_ebitda_max} 倍、利息覆盖不低于 ${g.interest_coverage_min} 倍（公司不单独披露利息支出时，按有息负债的 ${pct(g.interest_rate_assumed ?? 0.065, 1)} 估算）、近5年至少 ${g.fcf_positive_years_min} 年自由现金流为正、F-score 不低于 ${g.piotroski_min}、M-score 低于 ${g.beneish_max}（公司不披露毛利或应收账款，或应收账款不到年收入的 2% 时，相应的指数按中性值计）；银行、保险、公用事业各用自己的指标，房地产信托按经营现金流口径看杠杆和利息覆盖（账面利润含出售物业的收益）。</li>
+    <li>数据核对：近十二个月 EPS 与行情源的数字相差超过 ${pct(g.eps_check_tolerance, 0)}（且超过 ${g.eps_check_dollars ?? "—"} 美元）的公司不通过门槛，需先对照财报查明原因（数据有误、所含季度不同，或利润含一次性项目）。同时核对市值口径：按“市值/净利润”和按“股价/每股收益”算出的市盈率应当一致，两者相差超过 ${pct(g.eps_check_tolerance, 0)}（无论偏高还是偏低）说明股数或利润口径有问题，同样不通过。</li>
+    <li>股数与市值：有多类股份的公司（如只有一类股份上市），市值和每股估值按全部股份计算，取自行情源的公司总市值。上市股份之外还有合伙单位的公司（Up-C 结构，如部分券商、资管和房地产信托），市值按上市股份加合伙单位计算，净资产和分红回购按同一比例换算到整个公司。</li>
+    <li>市盈率（近12个月）= 现价 ÷ 稀释每股收益（财报数据，已按拆股调整），与页面上的“稀释 EPS”可直接对上；财报里没有单一口径每股收益的公司（按股份类别分别披露）改用市值 ÷ 净利润。</li>
+    <li>EBITDA = 营业利润 + 折旧与摊销。折旧与摊销取公司披露的合计数；只分项披露的，把折旧和无形资产摊销相加。</li>
+    <li>股息率 = 近四个季度的普通股股息 ÷ 当前市值。普通股股息按每个季度的“每股股息 × 当季股数”相加，不含优先股股息和付给子公司少数股东的分红；公司不逐季披露每股股息时，改用现金流量表的股息支付总额。回购多的公司，这个数字会略高于“每股股息 ÷ 股价”。</li>
+    <li>自身历史分位里的“现在”与历史各月用同一套口径（财报的稀释股数和负债），所以可能和上方估值栏的数字略有出入；财报股数的单位与上市股份不同的公司（如伯克希尔），以及有合伙单位的公司，历史水平已换算到今天的口径。</li>
     <li>自由现金流 = 经营现金流 − 资本开支。资本开支包含公司单列的软件开发、软件购置和经常性的无形资产购置；对通过门槛的公司，再与行情源现金流量表核对，取较大的数字。</li>
-    <li>估值：与自身十年历史比（分位不高于 ${pct(cfg.valuation.hist_cheap_pct, 0)}）或情景估值空间不低于 ${pct(cfg.valuation.min_margin_of_safety, 0)}，并与同行业比较；盈利随周期大幅波动的公司改用收入和净资产口径。分析师对未来12个月的 EPS 预期明显低于近十二个月 EPS 时（低 ${pct(1 - cfg.valuation.forward_cap, 0)} 以上），市盈率分位和情景估值按预期盈利计算，避免把一次性收益当成便宜。</li>
+    <li>估值：与自身十年历史比（分位不高于 ${pct(cfg.valuation.hist_cheap_pct, 0)}）或情景估值空间不低于 ${pct(cfg.valuation.min_margin_of_safety, 0)}，并与同行业比较；盈利随周期大幅波动的公司改用收入和净资产口径。分析师对未来12个月的 EPS 预期明显低于近十二个月 EPS 时（低 ${pct(1 - cfg.valuation.forward_cap, 0)} 以上），市盈率分位和情景估值按预期盈利计算，避免把一次性收益当成便宜。未来12个月 EPS 由本财年和下财年的一致预期按时间加权得出；“本财年”以公司最新发布的业绩为准（第四季度业绩一发布就换到下一个财年）。</li>
+    <li>新业绩与数据时点：公司已发布新一期业绩、而这份财报还没有进入数据时（发布业绩到提交 10-Q/10-K 之间的几天到几周），先从行情源的报表补入新的一季；补不到的，当日不推荐，并在“风险与待核实”里注明。</li>
     <li>暂时性：把近3个月的股价变动拆成“盈利预期变动”和“估值倍数变动”，再看预期修正方向、最新季度经营数据、是个股下跌还是行业一起跌。未来12个月 EPS 预期90天内下调超过 ${pct(-cfg.temporary.max_eps_cut_90d, 0)} 直接否决。</li>
     <li>择时：只在“上升趋势中的回调”“深跌后筑底”“财报大跌后企稳”这类形态给出建仓计划；仍在下跌或短期涨幅过大的进入观察名单。</li>
     <li>综合分权重：质量 ${w.quality}、估值 ${w.valuation}、暂时性 ${w.temporary}、择时 ${w.timing}、量化 ${w.quant}、事件 ${w.events}。每天最多推荐 ${cfg.picks.max_per_day} 只，同一行业最多 ${cfg.picks.max_per_sector} 只，${cfg.picks.repeat_block_days} 天内不重复推荐同一只。</li>
@@ -406,7 +415,16 @@ function rangeBar(d) {
   const all = [d.p25, d.median, d.p75, d.now].filter(isN);
   if (all.length < 4) return "";
   const lo = Math.min(...all) * 0.9, hi = Math.max(...all) * 1.1, x = v => ((v - lo) / (hi - lo) * 100).toFixed(1);
+  if (!(hi > lo)) return "";
   return `<div class="range" title="色块为历史 25%–75% 区间，细线为中位数，粗线为当前"><i style="left:${x(d.p25)}%;width:${(x(d.p75) - x(d.p25)).toFixed(1)}%"></i><em style="left:${x(d.median)}%"></em><u style="left:${x(d.now)}%"></u></div>`;
+}
+// the figures of the "财务" box by kind of company
+function finItems(s, fin, reit) {
+  const f = s.fund || {}, m = f.profitability || {}, hl = f.health || {}, g = f.growth || {}, ttm = f.ttm || {}, q = f.quality || {};
+  const growth = [["收入5年复合增速", pct(g.revenue_cagr_5y)], ["EPS 5年复合增速", pct(g.eps_cagr_5y)], ["最新季度收入同比", spct(g.revenue_yoy_latest_q)], ["最新季度EPS同比", spct(g.eps_yoy_latest_q)]];
+  if (fin) return [["收入（近12个月，美元）", yi(ttm.revenue)], ["净利润", yi(ttm.net_income)], ["稀释 EPS", num(ttm.eps)], ["ROE", pct(m.roe)], ["ROE 5年中位数", pct(m.roe_5y_median)], ["净资产/总资产", pct(hl.equity_to_assets)]].concat(growth);
+  if (reit) return [["收入（近12个月，美元）", yi(ttm.revenue)], ["净利润", yi(ttm.net_income)], ["经营现金流", yi(ttm.cfo)], ["稀释 EPS", num(ttm.eps)], ["有息负债", yi(hl.debt)], ["现金", yi(hl.cash)], ["负债/EBITDA", mult(hl.debt_to_ebitda)], ["利息覆盖（EBIT/利息）", mult(hl.interest_coverage)]].concat(growth);
+  return [["收入（近12个月，美元）", yi(ttm.revenue)], ["营业利润", yi(ttm.ebit)], ["净利润", yi(ttm.net_income)], ["自由现金流", yi(ttm.fcf)], ["稀释 EPS", num(ttm.eps)], ["营业利润率", pct(m.operating_margin)], ["自由现金流率", pct(m.fcf_margin)], ["ROIC", pct(m.roic)], ["ROIC 5年中位数", pct(m.roic_5y_median)], ["ROE", pct(m.roe)], ["净负债/EBITDA", hl.net_cash ? "净现金" : mult(hl.net_debt_to_ebitda)], ["利息覆盖", mult(hl.interest_coverage)], ["有息负债", yi(hl.debt)], ["现金", yi(hl.cash)]].concat(growth, [["F-score", num(q.piotroski_f, 1)], ["M-score", num(q.beneish_m)], ["Z-score", num(q.altman_z)]]);
 }
 function kv(pairs) { return `<div class="kv">${pairs.filter(p => p).map(([l, v]) => `<div><label>${l}</label><b>${v}</b></div>`).join("")}</div>`; }
 function detail(s) {
@@ -419,21 +437,33 @@ function detail(s) {
   h += `<div class="box"><div class="scores" style="padding:0;border:0">${scoreCells(s)}</div></div>`;
   const rules = (D.gate_rules || {})[s.template] || {};
   h += `<div class="box"><h2>质量门槛（${esc(D.labels.template[s.template] || s.template)}）</h2><ul class="gate">${(s.gate || []).map(c => `<li class="${c.ok === true ? "ok" : c.ok === false ? "no" : "na"}">${esc(c.name)}${c.value ? "：" + esc(c.value) : ""}<small>标准：${esc(rules[c.name] || "")}</small></li>`).join("")}</ul>${list(th.quality)}</div>`;
-  h += `<div class="box"><h2>估值</h2>${kv([["市盈率（近12个月）", mult(v.pe_ttm)], ["预期市盈率", mult(v.pe_fwd)], ["EV/EBIT", mult(v.ev_ebit)], ["EV/EBITDA", mult(v.ev_ebitda)], ["自由现金流收益率", pct(v.fcf_yield)], ["市净率", mult(v.p_book)], ["EV/收入", mult(v.ev_sales)], ["股息率", pct(v.dividend_yield)], ["回购收益率", pct(v.buyback_yield)], ["市值（美元）", yi(v.market_cap)], ["企业价值（美元）", yi(v.enterprise_value)], ["行业内便宜程度", pct(v.sector_cheap_pct, 0)]])}`;
+  // only the measures that mean something for this kind of company: a bank or insurer has no
+  // enterprise value, operating profit or free cash flow in the usual sense; a property trust is read on its cash flow
+  const fin = s.template === "bank" || s.template === "financial", reit = s.template === "reit";
+  const pe = [["市盈率（近12个月）", mult(v.pe_ttm)], ["预期市盈率", mult(v.pe_fwd)]], cheap = ["行业内便宜程度", pct(v.sector_cheap_pct, 0)];
+  const valItems = fin ? pe.concat([["市净率", mult(v.p_book)], ["股息率", pct(v.dividend_yield)], ["回购收益率", pct(v.buyback_yield)], ["市值（美元）", yi(v.market_cap)], cheap])
+    : reit ? pe.concat([["市值/经营现金流", mult(v.p_ffo)], ["EV/EBITDA", mult(v.ev_ebitda)], ["市净率", mult(v.p_book)], ["股息率", pct(v.dividend_yield)], ["市值（美元）", yi(v.market_cap)], ["企业价值（美元）", yi(v.enterprise_value)], cheap])
+    : pe.concat([["EV/EBIT", mult(v.ev_ebit)], ["EV/EBITDA", mult(v.ev_ebitda)], ["自由现金流收益率", pct(v.fcf_yield)], ["市净率", mult(v.p_book)], ["EV/收入", mult(v.ev_sales)], ["股息率", pct(v.dividend_yield)], ["回购收益率", pct(v.buyback_yield)], ["市值（美元）", yi(v.market_cap)], ["企业价值（美元）", yi(v.enterprise_value)], cheap]);
+  h += `<div class="box"><h2>估值</h2>${kv(valItems)}`;
   (v.hist || []).forEach(d => { h += `<p style="margin:8px 0 0">${esc(d.name)}：现在 <span class="num">${num(d.now, 1)}</span>，自身近 ${d.n} 个月的 ${pct(d.pct, 0)} 分位（25% ${num(d.p25, 1)} / 中位数 ${num(d.median, 1)} / 75% ${num(d.p75, 1)}）</p>${rangeBar(d)}`; });
   const fr = v.fair || {};
   if (isN(fr.base)) {
-    const a = fr.assumptions || {}, how = {dcf: "所有者盈余折现", roe: "ROE-净资产模型", own_range: "自身历史估值区间"}[fr.method] || "";
-    const ass = fr.method === "dcf" ? `所有者盈余 ${yi(a.owner_earnings)} 美元（${a.years_averaged} 年平均），前5年增长 ${pct(a.growth_5y)}，折现率 ${pct(a.discount_rate)}，永续增长 ${pct(a.terminal_growth)}，对应约 ${num(a.implied_multiple, 1)} 倍盈余` : fr.method === "roe" ? `每股净资产 ${num(a.book_value_per_share)}，常态 ROE ${pct(a.roe_normal)}，折现率 ${pct(a.discount_rate)}，增长 ${pct(a.growth)}` : `按自身历史 ${esc(a.multiple || "")} 的 25% / 中位数 / 75% 分位（${a.months} 个月）`;
-    h += `<p style="margin:10px 0 0">情景估值（${how}）：悲观 <span class="num">${num(fr.bear)}</span>　基准 <span class="num">${num(fr.base)}</span>　乐观 <span class="num">${num(fr.bull)}</span>，基准较现价 <b class="num">${spct(fr.mos, 0)}</b></p><p class="note">假设：${ass}。这是粗略的锚，不是目标价。</p>`;
+    const a = fr.assumptions, how = {dcf: "所有者盈余折现", roe: "ROE-净资产模型", own_range: "自身历史估值区间"}[fr.method] || "";
+    // the assumptions travel only with stocks that passed the quality gate
+    let ass = "";
+    if (a && fr.method === "dcf") ass = `所有者盈余 ${yi(a.owner_earnings)} 美元${isN(a.years_averaged) ? `（${a.years_averaged} 年平均）` : ""}，前5年增长 ${pct(a.growth_5y)}，折现率 ${pct(a.discount_rate)}，永续增长 ${pct(a.terminal_growth)}${isN(a.implied_multiple) ? `，对应约 ${num(a.implied_multiple, 1)} 倍盈余` : ""}`;
+    else if (a && fr.method === "roe") ass = `每股净资产 ${num(a.book_value_per_share)}，常态 ROE ${pct(a.roe_normal)}，折现率 ${pct(a.discount_rate)}，增长 ${pct(a.growth)}`;
+    else if (a && fr.method === "own_range") ass = `按自身历史${esc(a.multiple_cn || {pe: "市盈率", p_book: "市净率", p_ffo: "市值/经营现金流", ev_sales: "EV/收入", p_sales: "市销率"}[a.multiple] || "估值倍数")}的 25% / 中位数 / 75% 分位${isN(a.months) ? `（${a.months} 个月）` : ""}`;
+    h += `<p style="margin:10px 0 0">情景估值${how ? `（${how}）` : ""}：悲观 <span class="num">${num(fr.bear)}</span>　基准 <span class="num">${num(fr.base)}</span>　乐观 <span class="num">${num(fr.bull)}</span>，基准较现价 <b class="num">${spct(fr.mos, 0)}</b></p><p class="note">${ass ? `假设：${ass}。` : ""}这是粗略的锚，不是目标价。</p>`;
   }
   h += `</div>`;
   if (tp.parts) h += `<div class="box"><h2>下跌是暂时的吗（${sc(tp.score)} 分）</h2>${kv([["近3个月股价", spct(tp.price_chg_3m)], ["未来12个月EPS预期（90天）", spct(tp.eps_chg_90d)], ["估值倍数变动", spct(tp.multiple_chg_3m)], ["分析师预期数据", tp.estimates ? "有" : "无"]])}${list(th.temporary)}${(tp.red_flags || []).length ? `<div class="risk">${tp.red_flags.map(x => `<p class="stop">${esc(x)}</p>`).join("")}</div>` : ""}</div>`;
   if (e.available || isN(e.pe_fwd)) h += `<div class="box"><h2>分析师预期</h2>${kv([["未来12个月 EPS", num(e.eps_ntm)], ["30天变动", spct(e.eps_chg_30d)], ["90天变动", spct(e.eps_chg_90d)], ["近30天上调 / 下调", (e.rev_up_30d ?? "—") + " / " + (e.rev_down_30d ?? "—")], ["本财年 EPS 增速", pct(e.eps_growth_fy1)], ["下财年 EPS 增速", pct(e.eps_growth_fy2)], ["下财年收入增速", pct(e.rev_growth_fy2)], ["分析师人数", isN(e.analysts) ? e.analysts.toFixed(0) : "—"], ["目标价均值", num(e.target_mean)], ["下次财报", esc(e.next_earnings || "—") + (e.next_earnings_estimated ? "（预估）" : "")]])}
+    ${e.year_end && isN(e.eps_ntm) ? `<p class="note">未来12个月 EPS 由截至 ${esc(e.year_end)} 的财年和其后一个财年的预期按时间加权${e.mixed ? "；这两个财年的预期口径不一致，取较低的算法，仅供参考" : ""}。</p>` : ""}
     ${(e.surprises || []).length ? `<p class="note">近几个季度 EPS 相对预期：${e.surprises.map(x => `${esc(x.quarter)} ${spct(x.surprise)}`).join("，")}</p>` : ""}</div>`;
   h += `<div class="box"><h2>财务（最新财报期 ${esc(f.period || "—")}${f.source === "quote" ? (f.sec_period && f.sec_period < f.period ? "，SEC 数据到 " + esc(f.sec_period) + "，其后各季来自行情源" : "，最新一季来自行情源") : ""}）</h2>
-    ${kv([["收入（近12个月，美元）", yi(ttm.revenue)], ["营业利润", yi(ttm.ebit)], ["净利润", yi(ttm.net_income)], ["自由现金流", yi(ttm.fcf)], ["稀释 EPS", num(ttm.eps)], ["营业利润率", pct(m.operating_margin)], ["自由现金流率", pct(m.fcf_margin)], ["ROIC", pct(m.roic)], ["ROIC 5年中位数", pct(m.roic_5y_median)], ["ROE", pct(m.roe)], ["净负债/EBITDA", hl.net_cash ? "净现金" : mult(hl.net_debt_to_ebitda)], ["利息覆盖", mult(hl.interest_coverage)], ["有息负债", yi(hl.debt)], ["现金", yi(hl.cash)], ["收入5年复合增速", pct(g.revenue_cagr_5y)], ["EPS 5年复合增速", pct(g.eps_cagr_5y)], ["最新季度收入同比", spct(g.revenue_yoy_latest_q)], ["最新季度EPS同比", spct(g.eps_yoy_latest_q)], ["F-score", num(q.piotroski_f, 1)], ["M-score", num(q.beneish_m)], ["Z-score", num(q.altman_z)]])}`;
-  if ((s.annual || []).length) h += `<div class="tbl-wrap"><table><thead><tr><th>财年截止</th><th class="n">收入</th><th class="n">营业利润</th><th class="n">净利润</th><th class="n">EPS</th><th class="n">自由现金流</th><th class="n">稀释股本(百万)</th></tr></thead><tbody>${s.annual.map(y => `<tr><td class="n" style="text-align:left">${esc(y.fy)}</td><td class="n">${yi(y.rev)}</td><td class="n">${yi(y.op)}</td><td class="n">${yi(y.ni)}</td><td class="n">${num(y.eps)}</td><td class="n">${yi(y.fcf)}</td><td class="n">${isN(y.sh) ? y.sh.toFixed(0) : "—"}</td></tr>`).join("")}</tbody></table></div><p class="note">金额单位：美元。</p>`;
+    ${kv(finItems(s, fin, reit))}`;
+  if ((s.annual || []).length) h += `<div class="tbl-wrap"><table><thead><tr><th>财年截止</th><th class="n">收入</th>${fin ? "" : `<th class="n">营业利润</th>`}<th class="n">净利润</th><th class="n">EPS</th>${fin ? "" : `<th class="n">自由现金流</th>`}<th class="n">稀释股本(百万)</th></tr></thead><tbody>${s.annual.map(y => `<tr><td class="n" style="text-align:left">${esc(y.fy)}</td><td class="n">${yi(y.rev)}</td>${fin ? "" : `<td class="n">${yi(y.op)}</td>`}<td class="n">${yi(y.ni)}</td><td class="n">${num(y.eps)}</td>${fin ? "" : `<td class="n">${yi(y.fcf)}</td>`}<td class="n">${isN(y.sh) ? y.sh.toFixed(0) : "—"}</td></tr>`).join("")}</tbody></table></div><p class="note">金额单位：美元。</p>`;
   h += `</div>`;
   h += `<div class="box"><h2>技术面（${esc(setupName(t.setup))}，择时 ${sc(t.timing_score)} 分）</h2>${list((t.setup_notes || []))}
     ${kv([["RSI(14)", num(t.rsi14, 0)], ["较50日均线", spct(t.vs_sma50)], ["较200日均线", spct(t.vs_sma200)], ["距52周高点", pct(t.from_high_52w)], ["52周区间", num(t.low_52w) + "–" + num(t.high_52w)], ["周ATR/股价", pct(t.atr14_week_pct)], ["近1月", spct(t.ret_1m)], ["近3月", spct(t.ret_3m)], ["近12月", spct(t.ret_12m)], ["相对行业3月", spct(t.rel_sector_3m)], ["一年贝塔", num(t.beta_1y)]])}
@@ -508,7 +538,8 @@ function start(saved) {
     D = Object.assign({}, rows[0], {stocks: rows.slice(1)});
     D.stocks.forEach(s => { BY[s.symbol] = s; BY[s.symbol.replace(".", "-")] = s; });
     const c = D.counts;
-    document.getElementById("asof").textContent = `数据日期 ${D.as_of}（美股收盘后）` + (D.notice ? "｜" + D.notice : "");
+    document.getElementById("asof").textContent = `数据日期 ${D.as_of}（美股收盘后）` + (D.notice ? "｜" + D.notice : "")
+      + (D.engine && D.engine !== PAGE_VERSION ? `｜这份数据由 ${D.engine} 版程序生成，页面文件是 ${PAGE_VERSION} 版：把更新包里的文件全部上传并运行一次 daily 后即一致` : "");
     document.getElementById("regime").innerHTML = (D.market.notes || []).map(n => `<span>${esc(n)}</span>`).join("");
     document.getElementById("n-today").textContent = D.picks.length;
     document.getElementById("n-watch").textContent = (c.candidate || 0) + (c.tracked || 0) + (c.wait || 0);

@@ -30,9 +30,11 @@ import pipeline as PL
 import scoring as S
 import sources as SRC
 
+VERSION = "4.2"                 # the same in every file of one release (see check_files)
+
 SLOW_QUOTE_KEYS = ("total_debt", "total_cash", "total_revenue", "beta", "sector_y", "industry_y", "target_mean",
                    "analysts", "rating_mean", "short_pct", "fin_currency", "name", "eps_ttm", "eps_fwd", "shares",
-                   "shares_basis", "shares_listed")
+                   "shares_basis", "shares_listed", "last_fy_end", "next_fy_end", "most_recent_quarter")
 DEEP_EST_KEYS = ("surprises", "actions", "insider_buys", "insider_sales_count", "last_earnings", "next_earnings",
                  "next_earnings_estimated")
 CACHE_DAYS = 7                 # quote details and estimates of an earlier run may stand in this long
@@ -327,19 +329,31 @@ class Offline(object):
 # The run
 # --------------------------------------------------------------------------
 def stale_filers(recs, subs_by):
-    """Symbols whose newest quarterly/annual report is not in the SEC's structured data yet."""
+    """Symbols that have reported a newer period than the fundamentals hold.
+
+    Three signs, any of which is enough:
+      * the list of filings shows a 10-Q/10-K for a later period (filed, not yet in the SEC's
+        structured data);
+      * results were released too long after the latest period to be about it - the weeks
+        between an earnings release and the report itself (scoring.results_ahead);
+      * the quote source names a later "most recent quarter"."""
     out = []
     for r in recs:
         f = r.get("fund") or {}
         if "error" in f or not f.get("latest_period_end"):
             continue
-        latest = None
-        for row in (subs_by.get(r["symbol"]) or {}).get("filings") or []:
-            if row[0] in ("10-Q", "10-K") and row[2]:
-                latest = row[2]
-                break
-        if latest and (dt.date.fromisoformat(latest) - dt.date.fromisoformat(f["latest_period_end"])).days > 20:
-            out.append(r["yahoo"])
+        try:
+            have = dt.date.fromisoformat(f["latest_period_end"])
+            latest = None
+            for row in (subs_by.get(r["symbol"]) or {}).get("filings") or []:
+                if row[0] in ("10-Q", "10-K") and row[2]:
+                    latest = row[2]
+                    break
+            newer = [latest, (r.get("quote") or {}).get("most_recent_quarter")]
+            if any(d and (dt.date.fromisoformat(str(d)[:10]) - have).days > 20 for d in newer) or S.results_ahead(r):
+                out.append(r["yahoo"])
+        except ValueError:                          # a date that is none
+            continue
     return out
 
 
@@ -402,11 +416,48 @@ def lagging(frames, symbols, expected=None):
     return [sym for sym in symbols if (last_bar(frames.get(sym)) or "") < target and frames.get(sym) is not None], target
 
 
+def check_files():
+    """Stop before anything is computed when the program files are not of one release.
+
+    The files call into each other; an upload that leaves one of them behind would either
+    fail company by company or - worse - run through on a mix of old and new rules and show
+    figures that are wrong without saying so.  A stopped run keeps the previous results and
+    shows up as failed in the Actions list."""
+    import fundamentals
+    import plan
+    mods = {"fundamentals.py": fundamentals, "normalize.py": N, "pipeline.py": PL, "plan.py": plan, "scoring.py": S}
+    found = {name: getattr(mod, "VERSION", "4.1 或更早") for name, mod in mods.items()}
+    found["run_daily.py"] = VERSION
+    if set(found.values()) != {PL.ENGINE_VERSION}:
+        raise RuntimeError("程序文件的版本不一致（%s）。请把更新包里的全部文件重新上传（含 docs 文件夹），再运行一次。" % "，".join(
+            "%s：%s" % kv for kv in sorted(found.items())))
+
+
+def page_notice(out_dir):
+    """A line for the top of the page and the reminder when the web page file is not of this
+    release (it reads the results with other rules than those that wrote them); None when it
+    is, or when there is no page file next to the results (test runs)."""
+    import re
+    path = os.path.join(out_dir, "docs", "index.html")
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            m = re.search(r'PAGE_VERSION\s*=\s*"([^"]+)"', fh.read())
+    except (OSError, UnicodeDecodeError):
+        return None
+    have = m.group(1) if m else "4.1 或更早"
+    if have == PL.ENGINE_VERSION:
+        return None
+    return "网页文件 docs/index.html 是 %s 版，计算程序是 %s 版，页面显示可能有误：请把更新包里的 docs 文件夹一并上传" % (have, PL.ENGINE_VERSION)
+
+
 def run(provider, out_dir, today, config, notice=None):
+    check_files()
     cfg = merge_config(S.DEFAULT_CONFIG, config)
     status = {"started_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M"), "today": today.isoformat()}
     t_run = time.time()
-    notices = [notice] if notice else []
+    notices = [n for n in (notice, page_notice(out_dir)) if n]
 
     universe, status["universe"] = provider.universe(cfg.get("universe"))
     (facts_by, subs_by), status["edgar"] = provider.edgar(universe, today)
@@ -504,9 +555,11 @@ def run(provider, out_dir, today, config, notice=None):
     order = priority(recs)
     stale = stale_filers(recs, subs_by)
     holes = [x for x in incomplete(recs) if x not in stale]
-    log("pass 1 done: %d scored | %d with a newer report than the SEC data | %d with something missing in it" % (
+    log("pass 1 done: %d scored | %d that have reported a newer period than the SEC data holds | %d with something missing in it" % (
         len(order), len(stale), len(holes)))
-    stale = stale + holes
+    # the companies that can still be recommended first, in case the requests run out
+    rank = {sym: i for i, sym in enumerate(order)}
+    stale = sorted(stale + holes, key=lambda sym: rank.get(sym, len(rank)))
 
     # ---- per-ticker data
     budget = cfg.get("budgets") or {}
@@ -518,8 +571,8 @@ def run(provider, out_dir, today, config, notice=None):
     # the order in which the remaining per-ticker data is fetched follows from that
     statements = {}
     if stale:
-        statements, status["statements"] = tickers("statements", stale[:150], SRC.STATEMENT_SETS, False,
-                                                   budget.get("statements_s", 300))
+        statements, status["statements"] = tickers("statements", stale[:int(budget.get("statements", 180))],
+                                                   SRC.STATEMENT_SETS, False, budget.get("statements_s", 360))
     if statements:
         try:
             recs, _ = PL.build(universe, facts_by, subs_by, frames, quotes, ests_now({}), today,

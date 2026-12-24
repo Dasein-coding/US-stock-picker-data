@@ -15,7 +15,8 @@ import normalize as N
 import scoring as S
 import technicals as T
 
-ENGINE_VERSION = "4.1"
+ENGINE_VERSION = "4.2"
+VERSION = ENGINE_VERSION        # the same in every file of one release (checked by run_daily.check_files)
 
 
 def month_ends(df):
@@ -112,6 +113,50 @@ def capex_tables(raw):
     return "；".join(out)
 
 
+def results_day(est, flags, quote, today):
+    """The day of the latest results release ('YYYY-MM-DD' or None): the most recent of the
+    dates the sources give (one of them may come from a cache).
+
+    A results filing (8-K item 2.02) that is followed within two months by the company's
+    scheduled earnings date is not that release: preliminary figures put out ahead of it
+    (January trading updates, figures for a conference).  It is left out, so that neither the
+    fiscal year of the estimates nor the "newer results are out" rule moves on it.  The
+    scheduled date is today's from the quote (the cached one only without it); while the source
+    marks it as its own estimate, a filing less than two weeks before it is taken for the
+    release itself - such estimates are off by days."""
+    def day(v):
+        try:
+            return dt.date.fromisoformat(str(v)[:10]) if v else None
+        except ValueError:
+            return None
+
+    est, flags, quote = est or {}, flags or {}, quote or {}
+    filings = [d for d in map(day, flags.get("results_dates") or [flags.get("last_results_date")]) if d and d <= today]
+    source = quote if day(quote.get("next_earnings")) else est
+    ahead = day(source.get("next_earnings"))
+    if ahead:
+        nearest = 0 if source.get("next_earnings_estimated") is False else 14
+        filings = [d for d in filings if not nearest < (ahead - d).days < 60]
+    dates = [d for d in (day(est.get("last_earnings")), day(quote.get("last_earnings"))) if d and d <= today] + filings
+    return max(dates).isoformat() if dates else None
+
+
+def check_runner():
+    """Stop when the run script is older than this file (it would collect the data by the old
+    rules and hand them to the new ones).  The script checks the other files itself
+    (run_daily.check_files); this is the one case it cannot see.  Nothing to check when the
+    records are built by something else than the run script (tests)."""
+    import os
+    import sys
+    for name in ("__main__", "run_daily"):
+        mod = sys.modules.get(name)
+        if mod is not None and os.path.basename(getattr(mod, "__file__", "") or "") == "run_daily.py":
+            have = getattr(mod, "VERSION", "4.1 或更早")
+            if have != ENGINE_VERSION:
+                raise RuntimeError("程序文件的版本不一致（run_daily.py：%s，pipeline.py：%s）。请把更新包里的全部文件重新上传（含 docs 文件夹），再运行一次。"
+                                   % (have, ENGINE_VERSION))
+
+
 def build(universe, facts_by_symbol, subs_by_symbol, frames, quotes, ests, today,
           monthly=None, splits=None, statements=None, log=print):
     """One record per universe member.
@@ -127,9 +172,11 @@ def build(universe, facts_by_symbol, subs_by_symbol, frames, quotes, ests, today
     statements        yahoo symbol -> raw quarterly statements for companies whose SEC data is stale
     """
     monthly, splits, statements = monthly or {}, splits or {}, statements or {}
+    check_runner()
     bench = frames.get("SPY")
     recs, stats = [], {"no_facts": [], "no_prices": [], "supplemented": [], "crashed": [],
-                       "not_supplemented": [], "capex_from_source": [], "repaired": [], "capex_missing": []}
+                       "not_supplemented": [], "capex_from_source": [], "repaired": [], "capex_missing": [],
+                       "results_ahead": []}
     for m in universe:
         sym, ysym = m["symbol"], m.get("yahoo") or m["symbol"].replace(".", "-")
         quote = quotes.get(ysym) or {}
@@ -147,14 +194,12 @@ def build(universe, facts_by_symbol, subs_by_symbol, frames, quotes, ests, today
         flags = S.filing_flags(subs_by_symbol.get(sym), today)
         rec["filing_flags"] = flags
         try:
+            last_results = results_day(rec["est"], flags, quote, today)
+            rec["last_results"] = last_results
             if df is None or len(df) < 60:
                 rec["tech"] = {"error": "not enough price history"}
                 stats["no_prices"].append(sym)
             else:
-                # the most recent of the dates the sources give (one of them may come from a cache)
-                dates = [d for d in (rec["est"].get("last_earnings"), flags.get("last_results_date"),
-                                     quote.get("last_earnings")) if d and str(d)[:10] <= today.isoformat()]
-                last_results = max(str(d)[:10] for d in dates) if dates else None
                 rec["tech"] = T.analyze(df, bench=bench, sector=frames.get(S.SECTOR_ETF.get(sector, "")),
                                         earnings_date=last_results)
             rec["price"] = rec["tech"].get("price")
@@ -166,10 +211,11 @@ def build(universe, facts_by_symbol, subs_by_symbol, frames, quotes, ests, today
             else:
                 overlay = {"market_cap": quote.get("market_cap"), "total_debt": quote.get("total_debt"),
                            "total_cash": quote.get("total_cash"), "revenue_ttm": quote.get("total_revenue")}
-                if rec["price"] and quote.get("shares"):     # market value at the price actually used
-                    overlay["market_cap"] = rec["price"] * quote["shares"]
-                fund = F.analyze(facts, price=rec["price"], shares_hint=quote.get("shares"), today=today,
-                                 overlay=overlay, splits=splits.get(ysym))
+                # the share counts and the EPS of the quote source: analyze() settles which count
+                # the company's own figures stand on, and the market value at the price in use
+                hints = {"shares_hint": quote.get("shares"), "listed_hint": quote.get("shares_listed"),
+                         "eps_hint": quote.get("eps_ttm")}
+                fund = F.analyze(facts, price=rec["price"], today=today, overlay=overlay, splits=splits.get(ysym), **hints)
                 raw = statements.get(ysym)
                 if raw and "error" not in fund:
                     extra = N.statement_facts(raw, fund["latest_period_end"], F.period_boundaries(facts))
@@ -180,16 +226,14 @@ def build(universe, facts_by_symbol, subs_by_symbol, frames, quotes, ests, today
                     if checks:
                         facts = dict(facts)
                         facts.update(checks)
-                        fund = F.analyze(facts, price=rec["price"], shares_hint=quote.get("shares"), today=today,
-                                         overlay=overlay, splits=splits.get(ysym))
+                        fund = F.analyze(facts, price=rec["price"], today=today, overlay=overlay, splits=splits.get(ysym), **hints)
                     # 2. the source's statements for what the SEC data lacks: quarters it does
                     #    not have yet, a report missing in between.  Kept only when it adds something.
                     if "error" not in fund and isinstance(raw.get("quarterly_income_stmt"), dict) \
                             and any(k.startswith("yq:") for k in extra):
                         more = dict(facts)
                         more.update(extra)
-                        fund2 = F.analyze(more, price=rec["price"], shares_hint=quote.get("shares"), today=today,
-                                          overlay=overlay, splits=splits.get(ysym))
+                        fund2 = F.analyze(more, price=rec["price"], today=today, overlay=overlay, splits=splits.get(ysym), **hints)
                         ok, why = verdict(fund2, fund, needed(rec["template"]))
                         if ok:
                             fund, facts = fund2, more
@@ -198,16 +242,20 @@ def build(universe, facts_by_symbol, subs_by_symbol, frames, quotes, ests, today
                             stats["not_supplemented"].append("%s：%s" % (sym, why))
                 rec["fund"] = fund
                 if "error" not in fund:
-                    if raw and rec["template"] == "general" and (fund.get("ttm") or {}).get("capex") is None:
+                    if raw and rec["template"] == "general" and (fund.get("ttm") or {}).get("capex") is None \
+                            and fund.get("currency") in (None, "USD"):
                         stats["capex_missing"].append("%s：%s" % (sym, capex_tables(raw)))
                     if fund.get("capex_how") in ("quote", "quote_higher"):
                         stats["capex_from_source"].append(sym)
                     if fund.get("period_repairs"):
                         stats["repaired"].append(sym)
+                    if S.results_ahead(rec):         # reported since, and the report is not in the data
+                        stats["results_ahead"].append(sym)
                 if "error" not in fund and df is not None and rec["price"]:
                     months = merge_monthly(monthly.get(ysym), df)
                     rec["hist"] = F.valuation_history(facts, months, splits=splits.get(ysym), years=10, price_now=rec["price"],
-                                                      anchors={"revenue": quote.get("total_revenue")})
+                                                      anchors={"revenue": quote.get("total_revenue")},
+                                                      shares_now=fund.get("shares_attr") if fund.get("shares_how") != "filings" else None)
         except Exception as exc:                    # one bad company must not stop the run
             stats["crashed"].append("%s: %s: %s" % (sym, type(exc).__name__, str(exc)[:160]))
             rec.setdefault("tech", {"error": "calculation failed"})
@@ -285,8 +333,8 @@ def track_pick(pick, df, bench):
     out["days"] = int(last + 1)
     out["return_since_pick"] = round(px_now / pick["price"] - 1.0, 4)
     out["return_on_filled"] = None if not filled_pct else round(px_now / out["avg_cost"] - 1.0, 4)
-    out["max_drawdown_since_pick"] = round(float(lo[:last + 1].min()) / pick["price"] - 1.0, 4)
-    out["max_gain_since_pick"] = round(float(hi[:last + 1].max()) / pick["price"] - 1.0, 4)
+    out["max_drawdown_since_pick"] = round(min(0.0, float(lo[:last + 1].min()) / pick["price"] - 1.0), 4)
+    out["max_gain_since_pick"] = round(max(0.0, float(hi[:last + 1].max()) / pick["price"] - 1.0), 4)
     if bench is not None:
         b = dict(zip(bench["date"].astype(str).str[:10].values, bench["close"].astype(float).values))
         b0, b1 = b.get(pick["date"]), b.get(str(pdates[last]))
@@ -301,8 +349,11 @@ def track_pick(pick, df, bench):
             weekly_break = None
             for i in range(len(part)):
                 d = dt.date.fromisoformat(str(pdates[i]))
-                last_of_week = i == len(part) - 1 or dt.date.fromisoformat(str(pdates[i + 1])).isocalendar()[1] != d.isocalendar()[1]
-                if last_of_week and i < len(part) - 1 and close[i] < review:
+                if i < len(part) - 1:
+                    week_closed = dt.date.fromisoformat(str(pdates[i + 1])).isocalendar()[:2] != d.isocalendar()[:2]
+                else:                               # the newest bar: a Friday close ends its week
+                    week_closed = d.weekday() == 4
+                if week_closed and close[i] < review:
                     weekly_break = i
                     break
             if weekly_break is not None:
@@ -363,7 +414,7 @@ TECH_KEYS = ("date", "price", "chg_1d", "sma20", "sma50", "sma200", "vs_sma20", 
 VIEW_KEYS = ("available", "eps_ntm", "pe_fwd", "eps_chg_90d", "eps_chg_30d", "rev_up_30d", "rev_down_30d",
              "eps_growth_fy1", "eps_growth_fy2", "rev_growth_fy1", "rev_growth_fy2", "analysts", "surprises",
              "beats_4q", "target_mean", "target_upside", "next_earnings", "next_earnings_estimated",
-             "days_to_earnings")
+             "days_to_earnings", "year_end", "mixed")
 FULL_STAGES = ("pick", "candidate", "tracked", "wait", "structural", "not_cheap")
 
 
@@ -421,9 +472,16 @@ def export(r, spark=None):
             "gap_filled": bool(f.get("gap_filled")), "capex_source": f.get("capex_source"), "shares": mm(f.get("shares"))}
     if f.get("capex_how") == "quote_higher":
         fund["capex_how"] = "quote_higher"
-    listed = (r.get("quote") or {}).get("shares_listed")
-    if listed:                                       # several share classes: `shares` covers all of them
-        fund["shares_listed"] = mm(listed)
+    how = f.get("shares_how")
+    if how in ("all", "units", "unclear"):           # the quote source has two counts: which one fits
+        fund["shares_how"] = how
+        listed = (r.get("quote") or {}).get("shares_listed")
+        if listed:
+            fund["shares_listed"] = mm(listed)
+        if how == "units":
+            fund["share_factor"] = round(f.get("share_factor") or 1.0, 3)
+    if r.get("last_results"):
+        fund["last_results"] = r["last_results"]
     if f.get("latest_source") == "quote" and f.get("sec_latest_end"):
         fund["sec_period"] = f["sec_latest_end"]
     for k in ("ttm_as_of", "ttm_from_source", "period_repairs"):

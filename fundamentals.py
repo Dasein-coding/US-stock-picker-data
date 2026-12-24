@@ -14,7 +14,11 @@ and the ratios the screen uses.  Rules that matter:
     quarter is 91 days long (some companies use 12/12/12/16-week years, and
     some change their fiscal year)
   * every line item has an ordered list of candidate tags; the first tag
-    that has a value for a given period wins, period by period
+    that has a value for a given period wins, period by period.  Three
+    lines are read with more care, because companies state them under tags
+    of different coverage: revenue (Company.revenue_tags), depreciation and
+    amortisation (Company.da_rows, da_total) and interest expense
+    (Company.interest_rows)
   * single quarters and trailing twelve months are built by chaining
     reported periods end to end (and differences of year-to-date figures)
   * a number that cannot be derived is None - nothing is guessed
@@ -23,6 +27,8 @@ and the ratios the screen uses.  Rules that matter:
 import bisect
 import datetime as dt
 import math
+
+VERSION = "4.2"                 # the same in every file of one release (checked by run_daily.check_files)
 
 # --------------------------------------------------------------------------
 # Line items: ordered candidate tags (us-gaap unless prefixed)
@@ -40,17 +46,30 @@ FLOW = {
             "ResearchAndDevelopmentExpenseExcludingAcquiredInProcessCost"],
     "sga": ["SellingGeneralAndAdministrativeExpense"],
     "operating_income": ["OperatingIncomeLoss", "ifrs-full:ProfitLossFromOperatingActivities"],
+    # depreciation and amortisation as one line of the cash flow statement.  Companies that show
+    # the two apart (Danaher, Broadcom) have no such line: see "depreciation", "amortization"
+    # and da_total().  Among several tags the one with the largest figures is the total
+    # (Company.da_rows).
     "da": ["DepreciationDepletionAndAmortization", "DepreciationAndAmortization",
-           "DepreciationAmortizationAndAccretionNet", "Depreciation",
-           "ifrs-full:DepreciationAndAmortisationExpense"],
-    "interest_expense": ["InterestExpense", "InterestExpenseNonoperating", "InterestExpenseDebt",
-                         "InterestExpenseOperating", "InterestExpenseBorrowings",
+           "DepreciationAmortizationAndAccretionNet", "ifrs-full:DepreciationAndAmortisationExpense"],
+    "depreciation": ["Depreciation"],
+    "amortization": ["AmortizationOfIntangibleAssets"],
+    # the combined tags and the depreciation tag read as one line: for companies that use one
+    # in the annual report and the other in the quarterly ones, a trailing year can only be
+    # put together across the two
+    "da_any": ["DepreciationDepletionAndAmortization", "DepreciationAndAmortization",
+               "DepreciationAmortizationAndAccretionNet", "Depreciation",
+               "ifrs-full:DepreciationAndAmortisationExpense"],
+    "interest_expense": ["InterestExpense", "InterestAndDebtExpense", "InterestExpenseNonoperating",
+                         "InterestExpenseDebt", "InterestExpenseOperating", "InterestExpenseBorrowings",
                          "ifrs-full:InterestExpense", "ifrs-full:FinanceCosts",
                          "InterestPaidNet", "InterestPaid"],
+    # interest income less interest expense, for companies that state nothing else: a negative
+    # figure is a net expense (Company.interest_ttm)
+    "interest_net": ["InterestIncomeExpenseNonoperatingNet", "InterestIncomeExpenseNet"],
     "pretax_income": [
         "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
         "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments",
-        "IncomeLossFromContinuingOperationsBeforeIncomeTaxesDomestic",
         "ifrs-full:ProfitLossBeforeTax"],
     "tax": ["IncomeTaxExpenseBenefit", "ifrs-full:IncomeTaxExpenseContinuingOperations"],
     "net_income": ["NetIncomeLoss", "NetIncomeLossAvailableToCommonStockholdersBasic", "ProfitLoss",
@@ -85,6 +104,9 @@ FLOW = {
                    "ProvisionForCreditLosses", "ProvisionForLoanLossesExpensed"],
     # used only to rebuild revenue for companies that do not tag a revenue total
     "total_costs": ["CostsAndExpenses"],
+    # claims paid by an insurer.  Read for one purpose: a health insurer that also sells goods
+    # (pharmacy) states a cost of goods sold, and revenue less that alone is no gross profit
+    "benefits": ["PolicyholderBenefitsAndClaimsIncurredNet"],
     "net_interest_income": ["InterestIncomeExpenseNet", "InterestRevenueExpenseNet"],
     "noninterest_income": ["NoninterestIncome"],
 }
@@ -96,6 +118,9 @@ PER_SHARE = {
                     "ifrs-full:DilutedEarningsLossPerShare", "ifrs-full:BasicEarningsLossPerShare",
                     "IncomeLossFromContinuingOperationsPerDilutedShare",
                     "IncomeLossFromContinuingOperationsPerBasicShare"],
+    # dividends per share: for companies whose total dividend payment cannot be read from the
+    # cash flow statement tags (Simon Property, Public Storage, BlackRock), see ttm_block
+    "dps": ["CommonStockDividendsPerShareCashPaid", "CommonStockDividendsPerShareDeclared"],
 }
 SHARE_FLOW = {
     "shares_diluted": ["WeightedAverageNumberOfDilutedSharesOutstanding",
@@ -188,13 +213,26 @@ REVENUE_TOTALS = ("Revenues", "SalesRevenueNet", "RevenuesNetOfInterestExpense",
                   "RegulatedAndUnregulatedOperatingRevenue", "RealEstateRevenueNet", "ifrs-full:Revenue")
 # flows that only ever add up within a year (never negative): for these a year-to-date figure
 # can be checked against the periods it contains
-POSITIVE = ("revenue", "cogs", "rnd", "sga", "da", "interest_expense", "sbc", "capex", "capex_software",
-            "capex_software_dev", "capex_software_buy", "capex_intangibles", "buybacks", "dividends",
-            "total_costs")
+POSITIVE = ("revenue", "cogs", "rnd", "sga", "da", "da_any", "depreciation", "amortization", "interest_expense", "sbc",
+            "capex", "capex_software", "capex_software_dev", "capex_software_buy", "capex_intangibles",
+            "buybacks", "dividends", "total_costs", "benefits")
+# a cost that some filers state with a minus sign, and a few with a different sign from one report
+# to the next (Disney: plus in the quarterly reports, minus in the annual one).  Read as an amount
+# (Company.interest_rows).  Not so stock-based pay: a negative quarter there is a real reversal.
+UNSIGNED = ("interest_expense",)
+# interest paid in cash: read for interest expense only for periods that no expense tag covers
+CASH_INTEREST = ("InterestPaidNet", "InterestPaid")
 # cash flow statement lines: when the newest quarter's cash flow statement is not available
 # yet, their trailing year is taken as of the quarter before (and reported as such)
 CARRIED = ("cfo", "capex", "sbc", "da", "buybacks", "dividends", "stock_issued")
 CARRY_DAYS = 200
+# dividends from the per-share figures replace the cash flow statement's line only within this
+# range of it (the line can hold twice the common dividend where a subsidiary's co-owners are paid)
+DPS_BAND = (0.5, 1.5)
+# a weighted share count this much older than the period it is wanted for is out of date
+STALE_SHARES_DAYS = 400
+# receivables below this share of revenue: the M-score's receivables index says nothing
+TINY_RECEIVABLES = 0.02
 
 DAY = dt.timedelta(days=1)
 YEAR_LO, YEAR_HI = 350, 381          # days in a "full year" period (52 or 53 weeks, leap years)
@@ -438,8 +476,13 @@ class Company(object):
             if name == "revenue":
                 tags = self.revenue_tags(tags, kind)
             direct = {}
-            for tag in tags:
-                self.take_rows(direct, tag, kind)
+            if name == "da":
+                direct = self.da_rows(tags, kind)
+            elif name == "interest_expense":
+                direct = self.interest_rows(tags, kind)
+            else:
+                for tag in tags:
+                    self.take_rows(direct, tag, kind)
             if name == "revenue":
                 self.whole_revenue(direct, tags, kind)
             if kind != "shares":
@@ -449,6 +492,83 @@ class Company(object):
                     direct[k] = (direct[k][0] + extra,) + tuple(direct[k][1:])
             self.cache[("sec", name)] = direct
         return self.cache[("sec", name)]
+
+    def da_rows(self, tags, kind):
+        """Periods of the combined depreciation-and-amortisation line.
+
+        A company's tags for it can differ in what they cover: McDonald's states the total
+        under one tag and a part of it under another.  The tag with the largest figures of the
+        last four years is the total: larger on the periods two tags both have, else larger
+        per year (a tag that only exists since a merger doubled the figure is not "larger"
+        than the one that covers the years before as well).  Another tag fills a period only
+        where its level matches (within a quarter of the main tag's on the periods both have)
+        or where the period lies before the main tag's first one (an earlier tag for the same
+        line).  Negative figures are left out: the net accretion of an insurer is no cost."""
+        rows = {}
+        for tag in tags:
+            got = {}
+            self.take_rows(got, tag, kind)
+            got = {k: v for k, v in got.items() if v[0] > 0}
+            if got:
+                rows[tag] = got
+        if not rows:
+            return {}
+        latest = max(k[1] for got in rows.values() for k in got)
+        since = latest - dt.timedelta(days=4 * 366)
+
+        def level(got):
+            per_year = sorted(v[0] * 365.0 / length(*k) for k, v in got.items() if k[1] >= since and length(*k) >= 80)
+            return per_year[len(per_year) // 2] if per_year else 0.0
+
+        def against(tag, other):
+            """Median of tag / other on the periods of the last four years that both have
+            (None with fewer than two)."""
+            r = sorted(v[0] / rows[other][k][0] for k, v in rows[tag].items() if k in rows[other] and k[1] >= since)
+            return r[len(r) // 2] if len(r) >= 2 else None
+
+        order = sorted(rows, key=lambda t: (-level(rows[t]), tags.index(t)))
+        top = order[0]
+        for _ in range(len(order)):                  # until no tag is larger than `top` where both report
+            bigger = [t for t in order if t != top and (against(t, top) or 0.0) > 1.0]
+            if not bigger:
+                break
+            top = bigger[0]
+        order = [top] + [t for t in order if t != top]
+        main = rows[top]
+        direct = dict(main)
+        first = min(k[1] for k in main)
+        for tag in order[1:]:
+            ratios = sorted(v[0] / main[k][0] for k, v in rows[tag].items() if k in main)
+            alike = bool(ratios) and 0.75 <= ratios[len(ratios) // 2] <= 1.33
+            for k, v in rows[tag].items():
+                if k not in direct and (alike or k[1] < first):
+                    direct[k] = v
+        return direct
+
+    def interest_rows(self, tags, kind):
+        """Periods of interest expense, read as amounts (some companies tag a cost with a minus
+        sign, Disney with a different sign in the annual report than in the quarterly ones).
+
+        Companies state it under several tags, and not all mean the same: Linde's income
+        statement shows interest net of interest income, the notes the interest on its debt -
+        more than twice as much.  Where two tags give a figure for the same period the larger
+        one counts: a coverage ratio is to be measured against all the interest owed.  Interest
+        paid in cash (the cash flow statement's supplementary line) stands in only for periods
+        that no expense tag covers - often the full year of a company that states the expense
+        quarter by quarter under another name."""
+        direct = {}
+        for group in ([t for t in tags if t not in CASH_INTEREST], [t for t in tags if t in CASH_INTEREST]):
+            found = {}
+            for tag in group:
+                got = {}
+                self.take_rows(got, tag, kind)
+                for k, v in got.items():
+                    v = (abs(v[0]),) + tuple(v[1:])
+                    if k not in found or v[0] > found[k][0]:
+                        found[k] = v
+            for k, v in found.items():
+                direct.setdefault(k, v)
+        return direct
 
     def revenue_tags(self, tags, kind):
         """The revenue tags in the order to read them for this company.
@@ -464,7 +584,14 @@ class Company(object):
         Where the quote source's trailing revenue is known it settles doubtful cases: the
         trailing year is worked out with each tag in recent use read first (and in the plain
         standard order), and an order that comes clearly closer to that figure (by more than
-        half a percentage point, and within 10% of it) replaces the default."""
+        half a percentage point, and within 10% of it) replaces the default.
+
+        Such an order must stand on its first tag, though: that tag's own periods give the
+        same trailing year, or it states the same figures as the default tag in the latest
+        periods both report (a line that was renamed).  Invitation Homes tags its fee income - a twentieth of
+        revenue - under "revenue from contracts" since 2026; chained with the full year 2025 of
+        the main tag it came within 0.1% of the quote source's figure by chance, and the year
+        before then looked like a quarter of the real one (revenue "up 334%")."""
         rows = {t: [r for r in self.rows(t, kind) if r[0] is not None and r[2] is not None] for t in tags}
         latest = max((r[1] for rs in rows.values() for r in rs), default=None)
         if latest is None:
@@ -483,16 +610,30 @@ class Company(object):
         if anchor:                                   # a tag in use for a few years only may be the total
             orders += [o for o in ([t] + [x for x in tags if x != t] for t in tags if count[t]) if o not in orders]
         if anchor and len(orders) > 1:
-            def miss(order):
+            def trailing(order):
                 own = {}
                 for t in order:
                     self.take_rows(own, t, kind)
                 self.repair(None, own)
                 f = Flow(own, True)
                 e = f.latest_end()
-                v = None if e is None else f.ttm(e)
+                return None if e is None else f.ttm(e)
+
+            def miss(order):
+                v = trailing(order)
                 return abs(v / float(anchor) - 1.0) if v else float("inf")
-            errs = [miss(o) for o in orders]
+
+            def sound(order):
+                first, default = order[0], orders[0][0]
+                if first == default:
+                    return True
+                whole, alone = trailing(order), trailing(order[:1])
+                if whole and alone and abs(alone / whole - 1.0) <= 0.02:
+                    return True
+                base = {(r[0], r[1]): r[2] for r in rows[default]}
+                both = sorted((r[1], r[2] / base[(r[0], r[1])]) for r in rows[first] if base.get((r[0], r[1])))[-6:]
+                return len(both) >= 4 and all(0.98 <= x <= 1.02 for _, x in both)
+            errs = [miss(o) if sound(o) else float("inf") for o in orders]
             i = min(range(len(orders)), key=lambda j: errs[j])
             if errs[i] <= 0.10 and errs[0] > errs[i] + 0.005:
                 choice = orders[i]
@@ -735,6 +876,24 @@ class Company(object):
         """Trailing year of a line at `end`: chained from reported periods, else the quote
         source's own trailing figure where that source is accepted for the line.
         Returns (value, from_source)."""
+        if name == "da":
+            used = []
+
+            def piece(part):
+                v, src = self.trailing_one(part, end)
+                used.append(src)
+                if v is None and part in ("depreciation", "amortization"):
+                    # stated in the annual report only: the last fiscal year's figure (it moves slowly)
+                    for e in reversed(self.fiscal_years()):
+                        if 0 <= (end - e).days <= 460:
+                            v = self.annual_one(part, e)
+                            if v is not None:
+                                break
+                return v
+            return da_total(piece), any(used)
+        return self.trailing_one(name, end)
+
+    def trailing_one(self, name, end):
         v = self.flow(name).ttm(end)
         if v is not None:
             return v, False
@@ -744,12 +903,109 @@ class Company(object):
                 return v, True
         return None, False
 
+    def interest_ttm(self, end):
+        """Interest expense of the trailing year -> (amount, how, as of).
+
+        how: None  chained from the reported periods (or the quote source's own figure)
+             "carried"  as of an earlier period end or of the last fiscal year - many companies
+                        state the figure in the annual report only
+             "net"   only interest income less interest expense is stated.  The amount is then
+                     that net figure with its sign: negative = a net expense
+        as of: the period end the figure belongs to when it is not `end`."""
+        v, _ = self.trailing_one("interest_expense", end)
+        if v is not None:
+            return v, None, None
+        v, e = self.trailing_back("interest_expense", end)
+        if v is not None:
+            return v, "carried", e
+        n, _ = self.trailing_one("interest_net", end)
+        if n is not None:
+            return n, "net", None
+        n, e = self.trailing_back("interest_net", end)
+        if n is not None:
+            return n, "net", e
+        return None, None, None
+
+    def common_dividends(self, end):
+        """Dividends on the common shares over the year up to `end`, from the per-share
+        figures: for each of the four quarters the dividend per share times the shares of
+        that quarter -> (amount, per share) or (None, None).
+
+        Why not simply the cash flow statement's line: it counts every dividend the group
+        pays - on preferred shares (banks), to the co-owners of subsidiaries (casino groups,
+        General Motors) - and it counts payments, of which five can fall into twelve months
+        (Coca-Cola pays on the first day of a quarter or the last one of the quarter before).
+
+        Only single quarters count, each stated as such in a filing or left over from a
+        stated full year after its three stated quarters: year-to-date figures of dividends
+        per share cannot be chained, some companies repeat the quarterly rate under them
+        (Amgen).  Per-share figure and share count of a quarter come from the same report,
+        so their product does not depend on a later stock split."""
+        k = ("common_dividends", end)
+        if k in self.cache:
+            return self.cache[k]
+        # the rows as filed: the corrections made to lines that add up within a year (repair)
+        # would read a fourth quarter equal to a non-cumulative "annual" figure as a mistake
+        stated = {}
+        for tag in PER_SHARE["dps"]:
+            self.take_rows(stated, tag, "per_share")
+        quarters, years = {}, {}
+        for (s, e), v in stated.items():
+            n = length(s, e)
+            if QTR_LO <= n <= QTR_HI:
+                if e not in quarters or abs(n - 91) < abs(length(quarters[e][0], e) - 91):
+                    quarters[e] = (s, v[0])
+            elif YEAR_LO <= n <= YEAR_HI:
+                years[e] = (s, v[0])
+        near = dt.timedelta(days=10)
+        for e, (s, total) in years.items():           # a fourth quarter that only the annual report covers
+            if any(abs((x - e).days) <= 10 for x in quarters):
+                continue
+            inside = sorted(x for x in quarters if s + dt.timedelta(days=60) <= x <= e - dt.timedelta(days=60))
+            if len(inside) != 3 or abs((quarters[inside[0]][0] - s).days) > 10:
+                continue
+            if any(abs((quarters[b][0] - a).days) > 10 for a, b in zip(inside, inside[1:])):
+                continue
+            rest = total - sum(quarters[x][1] for x in inside)
+            if rest >= -0.005:
+                quarters[e] = (inside[-1] + DAY, max(rest, 0.0))
+        shares = self.flow("shares_diluted")
+
+        def count(e):
+            v, _ = shares.quarter(e, 10)
+            if v is None:                            # the fourth quarter: the year's average
+                for x in sorted(shares.near(e, 10), key=lambda d: abs((d - e).days)):
+                    longest = max(shares.by_end[x], key=lambda sv: length(sv[0], x))
+                    return longest[1]
+            return v
+
+        amount, per_share, at = 0.0, 0.0, end
+        for _ in range(4):
+            close = [x for x in quarters if abs((x - at).days) <= near.days]
+            if not close:
+                amount = None
+                break
+            x = min(close, key=lambda d: abs((d - at).days))
+            n = count(x)
+            if not n or n <= 0 or quarters[x][1] < 0:
+                amount = None
+                break
+            amount += quarters[x][1] * n
+            per_share += quarters[x][1]
+            at = quarters[x][0] - DAY
+        if amount is not None and not YEAR_LO - 1 <= (end - at).days <= YEAR_HI:
+            amount = None
+        self.cache[k] = (amount, per_share) if amount is not None else (None, None)
+        return self.cache[k]
+
     def trailing_back(self, name, end, days=CARRY_DAYS):
         """Trailing year of a cash flow line as of the latest earlier period end (within `days`)
         at which it can be put together -> (value, that end) or (None, None).  Capital spending
         falls back further on the last completed fiscal year (within 460 days)."""
         _, kind, _ = self.item(name)
         ends = {e for e in self.flow(name).ends if 0 < (end - e).days <= days}
+        if name == "da":                             # stated in two parts by some companies
+            ends.update(e for e in self.flow("depreciation").ends if 0 < (end - e).days <= days)
         src = self.source_flow(name)
         if src is not None:
             ends.update(e for e in src.ends if 0 < (end - e).days <= days)
@@ -761,10 +1017,10 @@ class Company(object):
             v = self.capex_ttm(e)[0] if name == "capex" else self.trailing_value(name, e)[0]
             if v is not None:
                 return v, e
-        if name == "capex":
+        if name in ("capex", "interest_expense", "interest_net"):
             for e in reversed(self.fiscal_years()):
                 if 0 <= (end - e).days <= 460:
-                    v = self.capex_annual(e)[0]
+                    v = self.capex_annual(e)[0] if name == "capex" else self.annual_value(name, e)
                     if v is not None:
                         return v, e
         return None, None
@@ -772,6 +1028,11 @@ class Company(object):
     def annual_value(self, name, fy_end):
         """Figure of one fiscal year: the reported full-year period, else (for lines that add
         up) the periods of that year chained end to end."""
+        if name == "da":
+            return da_total(lambda part: self.annual_one(part, fy_end))
+        return self.annual_one(name, fy_end)
+
+    def annual_one(self, name, fy_end):
         f = self.flow(name)
         v = f.annual().get(fy_end)
         if v is None and self.item(name)[2]:
@@ -1187,7 +1448,11 @@ class Company(object):
         return used[min(near, key=lambda d: abs((d - date).days))] if near else ""
 
     def at(self, name, date, tolerance=10):
-        """Balance at `date` (nearest reported date within `tolerance` days)."""
+        """Balance at `date` (nearest reported date within `tolerance` days).
+
+        Shareholders' equity: many companies state only total equity and the part that belongs
+        to the co-owners of subsidiaries (Procter & Gamble, Caterpillar, UnitedHealth); the
+        shareholders' part is then the difference of the two."""
         if date is None:
             return None
         s = self.stock(name)
@@ -1198,6 +1463,9 @@ class Company(object):
             gap = abs((d - date).days)
             if gap <= tolerance and (best is None or gap < best[0]):
                 best = (gap, v)
+        if best is None and name == "equity":
+            total = self.at("equity_total", date, tolerance)
+            return None if total is None else total - (self.at("minority", date, tolerance) or 0.0)
         return None if best is None else best[1]
 
     def latest_stock(self, name, not_after=None):
@@ -1392,15 +1660,49 @@ BALANCE_ITEMS = ("receivables", "inventory", "current_assets", "total_assets", "
                  "deposits", "loans", "deferred_revenue")
 
 
+def da_total(piece):
+    """Depreciation and amortisation of a period from the lines a company states.
+
+    piece(name) -> the figure for the period, or None, of
+        "da"            the combined line of the cash flow statement
+        "depreciation"  depreciation alone
+        "amortization"  amortisation of intangible assets
+        "da_any"        the combined tags and the depreciation tag read as one line
+
+    Most companies state the combined line, and it is the total.  Some state the two parts only
+    (Danaher, Broadcom: the amortisation of acquired intangibles is several times the
+    depreciation).  For some the "combined" tag holds the depreciation alone, recognisable
+    where the amortisation is larger than it, or where the two parts together are clearly more
+    (the cash flow line is trusted up to a gap of a fifth: it also nets small other items)."""
+    comb, dep, am = piece("da"), piece("depreciation"), piece("amortization")
+    parts = None if dep is None else dep + (am or 0.0)
+    if comb is not None and comb > 0:
+        total = comb
+        if am is not None and am > comb:
+            total = comb + am
+        elif parts is not None and comb < 0.8 * parts:
+            total = parts
+    elif parts is not None:
+        total = parts
+    else:
+        total = piece("da_any")
+        if total is not None and am is not None and am > total:
+            total = total + am
+    return total if total is not None and total > 0 else None
+
+
 def year_snapshot(co, fy_end):
     """Standardised figures for one completed fiscal year."""
     s = {"fy_end": fy_end.isoformat()}
     for name in ANNUAL_ITEMS:
         s[name] = co.capex_annual(fy_end)[0] if name == "capex" else co.annual_value(name, fy_end)
+    if s["interest_expense"] is None:               # only the net figure is stated
+        net = co.annual_value("interest_net", fy_end)
+        s["interest_expense"] = None if net is None or net >= 0 else -net
     s["eps_diluted"] = co.annual_value("eps_diluted", fy_end)
     s["shares_diluted"] = co.flow("shares_diluted").annual().get(fy_end)
     if s["gross_profit"] is None and s["revenue"] is not None and s["cogs"] is not None:
-        s["gross_profit"] = s["revenue"] - s["cogs"]
+        s["gross_profit"] = s["revenue"] - s["cogs"] - (co.annual_value("benefits", fy_end) or 0.0)
     for name in BALANCE_ITEMS:
         s[name] = co.at(name, fy_end)
     s["total_liabilities"] = co.liabilities(fy_end)
@@ -1496,26 +1798,61 @@ def piotroski(cur, prev):
     return round(sum(1 for t in used if t) * 9.0 / len(used), 1), len(used)
 
 
-def beneish(cur, prev):
-    """Beneish M-score (eight variables).  Above -1.78 suggests possible earnings management."""
+def beneish_detail(cur, prev):
+    """Beneish M-score (eight variables) -> (score or None, [indices set to the neutral value]).
+
+    Above -1.78 suggests possible earnings management.  An index whose inputs a company does
+    not report counts as 1, its neutral value: no gross profit line (many service companies),
+    no receivables, no split between current and other assets.  The score then rests on the
+    remaining variables - sales growth, accruals, leverage carry most of the weight.  With
+    more than two of the four balance-sheet indices missing, or without revenue, total assets,
+    liabilities, net income or operating cash flow in both years, there is no score.
+
+    The receivables index is also neutral where last year's receivables were under 2% of
+    revenue - a week of sales.  It is a ratio of two such shares, and on a base that small it
+    measures nothing: Lowe's sells for cash (receivables 0.1% of sales), bought a distributor
+    that sells on credit, the index came to 11 and the score to +7.25."""
+    neutral = []
+
+    def index(name, fn):
+        try:
+            v = fn()
+        except (TypeError, ZeroDivisionError, KeyError):
+            v = None
+        if v is None or v <= 0:
+            neutral.append(name)
+            return 1.0
+        return v
+
+    def ratio(key):
+        a, b = cur.get(key), prev.get(key)
+        return None if not a or not b else (a / cur["revenue"]) / (b / prev["revenue"])
+
+    soft = lambda s: 1.0 - ((s["current_assets"] + s["ppe"]) / s["total_assets"])          # noqa: E731
+    dep = lambda s: s["da"] / (s["da"] + s["ppe"])                                         # noqa: E731
+    lev = lambda s: s["total_liabilities"] / s["total_assets"]                             # noqa: E731
     try:
-        dsri = (cur["receivables"] / cur["revenue"]) / (prev["receivables"] / prev["revenue"])
-        gmi = (prev["gross_profit"] / prev["revenue"]) / (cur["gross_profit"] / cur["revenue"])
-        soft = lambda s: 1.0 - ((s["current_assets"] + s["ppe"]) / s["total_assets"])      # noqa: E731
-        aqi = soft(cur) / soft(prev) if soft(prev) > 0 else 1.0
         sgi = cur["revenue"] / prev["revenue"]
-        dep = lambda s: s["da"] / (s["da"] + s["ppe"])                                     # noqa: E731
-        depi = dep(prev) / dep(cur)
-        sgai = ((cur["sga"] / cur["revenue"]) / (prev["sga"] / prev["revenue"])
-                if cur.get("sga") and prev.get("sga") else 1.0)
-        lev = lambda s: s["total_liabilities"] / s["total_assets"]                         # noqa: E731
         lvgi = lev(cur) / lev(prev)
         tata = (cur["net_income"] - cur["cfo"]) / cur["total_assets"]
-    except (TypeError, ZeroDivisionError):
-        return None
+    except (TypeError, ZeroDivisionError, KeyError):
+        return None, []
+    dsri = index("dsri", lambda: ratio("receivables") if (prev.get("receivables") or 0) >= TINY_RECEIVABLES * prev["revenue"] else None)
+    gmi = index("gmi", lambda: 1.0 / ratio("gross_profit") if ratio("gross_profit") else None)
+    aqi = index("aqi", lambda: soft(cur) / soft(prev) if soft(prev) > 0 and soft(cur) > 0 else 1.0)
+    depi = index("depi", lambda: dep(prev) / dep(cur))
+    if len(neutral) > 2:
+        return None, neutral
+    sgai = ((cur["sga"] / cur["revenue"]) / (prev["sga"] / prev["revenue"])
+            if cur.get("sga") and prev.get("sga") else 1.0)
     m = (-4.84 + 0.92 * dsri + 0.528 * gmi + 0.404 * aqi + 0.892 * sgi + 0.115 * depi
          - 0.172 * sgai + 4.679 * tata - 0.327 * lvgi)
-    return round(m, 2)
+    return round(m, 2), neutral
+
+
+def beneish(cur, prev):
+    """The Beneish M-score alone (see beneish_detail)."""
+    return beneish_detail(cur, prev)[0]
 
 
 def altman(s, market_cap):
@@ -1560,8 +1897,32 @@ def ttm_block(co, end):
                 t[name], as_of[name] = v, e.isoformat()
                 if name == "capex":
                     t["capex_how"] = co.capex_ttm(e)[1] or co.capex_annual(e)[1]
+    # dividends on the common shares, where the per-share figures give them (see
+    # Company.common_dividends); the cash flow statement's line stays when the two are far
+    # apart - then one of them is not what it seems - and where there are no per-share figures
+    t["dividends_how"] = None
+    own, _ = co.common_dividends(end)
+    paid = t["dividends"]
+    if own is not None and own > 0 and (paid is None or (paid > 0 and DPS_BAND[0] <= own / paid <= DPS_BAND[1])):
+        t["dividends"], t["dividends_how"] = own, "per_share"
+        as_of.pop("dividends", None)
+        if "dividends" in from_source:               # no longer the quote source's figure
+            from_source.remove("dividends")
+    t["interest_how"], t["interest_net"] = None, None
+    if t["interest_expense"] is None:               # stated once a year, or only net of interest income
+        v, how, e = co.interest_ttm(end)
+        if how == "net":
+            t["interest_net"] = v                    # income less expense
+            if v < 0:
+                t["interest_expense"], t["interest_how"] = -v, "net"
+        elif v is not None:
+            t["interest_expense"], t["interest_how"] = v, how
+        if e is not None and t["interest_expense"] is not None:
+            as_of["interest_expense"] = e.isoformat()
     if t["gross_profit"] is None and t["revenue"] is not None and t["cogs"] is not None:
-        t["gross_profit"] = t["revenue"] - t["cogs"]
+        # ... less the claims of an insurer: UnitedHealth's cost of products sold is an eighth
+        # of revenue, its medical costs seven tenths - "88% gross margin" without them
+        t["gross_profit"] = t["revenue"] - t["cogs"] - (co.trailing_value("benefits", end)[0] or 0.0)
     t["fcf"] = None if t["cfo"] is None else t["cfo"] - (t["capex"] or 0.0)
     t["ebit"] = ebit_of(t["operating_income"], t["pretax_income"], t["interest_expense"], t["net_income"], t["tax"])
     t["ebit_estimated"] = t["operating_income"] is None and t["ebit"] is not None
@@ -1596,6 +1957,25 @@ def diluted_shares(co, end):
     return diluted_shares_filed(co, end)[0]
 
 
+def shares_for_history(co, end):
+    """Share count for the market value at a past period end: the weighted diluted count of
+    that period.
+
+    A few companies state that count per share class only, and the data then holds none after
+    some year (Hershey: 2014, Baker Hughes: 2021) - the last one would stay in use for every
+    month since.  The count on the cover page or balance sheet of the report for `end` stands
+    in then, if it is of the same order as that last figure (the count of one class among
+    several is not: Erie's cover page gives its 2,542 class B shares)."""
+    sh = diluted_shares(co, end)
+    earlier = [x for x in co.flow("shares_diluted").ends if x <= end]
+    if sh is None or not earlier or (end - earlier[-1]).days <= STALE_SHARES_DAYS:
+        return sh
+    d, out = co.latest_stock("shares_out", not_after=end + dt.timedelta(days=100))
+    if out and d is not None and (end - d).days <= STALE_SHARES_DAYS and 0.5 <= out / sh <= 2.0:
+        return out
+    return sh
+
+
 def diluted_shares_filed(co, end):
     """(shares, date of the filing the figure comes from) - the filing date tells on which
     share basis the figure is stated when the company has split its stock since."""
@@ -1609,7 +1989,53 @@ def diluted_shares_filed(co, end):
     return None, ""
 
 
-def analyze(facts, price=None, shares_hint=None, today=None, overlay=None, splits=None):
+# How far the trailing EPS of the filings may be from the quote source's before it is not relied
+# on for the price/earnings ratio (the gate's data check uses the same bounds by default)
+EPS_GAP_SHARE, EPS_GAP_DOLLARS = 0.25, 0.20
+
+
+def share_basis(listed, whole, implied):
+    """Which of the quote source's share counts the company's own figures stand on
+    -> (count behind net income and EPS, factor, how).
+
+    listed   the quote source's count of the listed share class, when it reports a larger
+             count for the whole company (else None)
+    whole    its count for the whole company (the one its market value stands on)
+    implied  trailing net profit / trailing EPS: the count the company's own figures imply
+
+    The two counts of the source differ for two quite different reasons, and the figures tell
+    them apart:
+      "all"      several classes of ordinary shares (Dell, Alphabet, Hershey).  All of them
+                 share in the reported profit: the whole count fits the profit per share.
+      "units"    partnership units next to the listed shares (Interactive Brokers, Blackstone,
+                 the operating partnerships of property trusts).  Their holders' part of the
+                 profit is not in net income or EPS: the listed count fits.  The company as a
+                 whole is `factor` times what the listed shares represent - market value,
+                 profit and book equity are all stated for the whole (as if the units had
+                 been exchanged), which leaves every ratio per share as it should be.
+      "unclear"  neither count fits the company's own figures within 15% (shares issued or
+                 bought back in bulk during the year, a count or a profit figure that is off).
+                 The market value stays on the source's whole count; the data check
+                 (scoring.data_check) says how far the two bases are apart.
+      "one"      the source has one count.
+    The market value always stands on count * factor - the source's whole count."""
+    ok = lambda x: x is not None and x > 0                                                 # noqa: E731
+    if not ok(whole):
+        return (listed if ok(listed) else None), 1.0, "one"
+    if not ok(listed) or whole <= 1.05 * listed:
+        return whole, 1.0, "one"
+    if not ok(implied):
+        return whole, 1.0, "all"
+    d_whole, d_listed = abs(math.log(whole / implied)), abs(math.log(listed / implied))
+    if min(d_whole, d_listed) > math.log(1.15):
+        return whole, 1.0, "unclear"
+    if d_whole <= d_listed:
+        return whole, 1.0, "all"
+    return listed, whole / listed, "units"
+
+
+def analyze(facts, price=None, shares_hint=None, today=None, overlay=None, splits=None,
+            listed_hint=None, eps_hint=None):
     """All fundamental figures for one company.
 
     overlay["revenue_ttm"] (the quote source's trailing revenue) also serves to tell a
@@ -1716,9 +2142,19 @@ def analyze(facts, price=None, shares_hint=None, today=None, overlay=None, split
     out["shares_reported"] = shares
     out["shares_as_of"] = None if sh_date is None else sh_date.isoformat()
     out["shares_diluted"] = diluted
+    factor, how = 1.0, "filings"
     if shares_hint:
-        shares = shares_hint
-    out["shares"] = shares
+        eps = t["eps"] if t.get("eps") is not None else eps_hint
+        implied = (t["net_income"] / eps if eps is not None and eps >= 0.2 and (t.get("net_income") or 0) > 0 else None)
+        shares, factor, how = share_basis(listed_hint, shares_hint, implied)
+    out["shares_attr"] = shares                      # the count behind net income and EPS
+    out["share_factor"] = factor                     # the whole company / what those shares represent
+    out["shares_how"] = how
+    shares = None if shares is None else shares * factor
+    out["shares"] = shares                           # the count behind the market value
+    overlay = dict(overlay)
+    if price and shares:                             # market value at the price actually used
+        overlay["market_cap"] = price * shares
 
     # ---- profitability and returns
     m = {}
@@ -1807,20 +2243,31 @@ def analyze(facts, price=None, shares_hint=None, today=None, overlay=None, split
     h["net_debt"] = None if debt_now is None and cash_now is None else (debt_now or 0.0) - (cash_now or 0.0)
     h["net_debt_to_ebitda"] = safe_div(h["net_debt"], t["ebitda"]) if pos_ebitda and debt_now is not None else None
     h["debt_to_ebitda"] = safe_div(debt_now, t["ebitda"]) if pos_ebitda else None
-    if t["interest_expense"] and t["interest_expense"] > 0 and t["ebit"] is not None:
-        h["interest_coverage"] = t["ebit"] / t["interest_expense"]
+    # interest expense.  Where a company states only "interest income less expense" and the
+    # figure is positive, it earns more interest than it pays - unless it is a net debtor well
+    # beyond what a positive figure can mean (then the filer shows its expense without the
+    # minus sign, and the amount is the expense)
+    interest, net = t["interest_expense"], t.get("interest_net")
+    h["net_interest_income"] = None
+    if interest is None and net is not None and net > 0:
+        if pos_ebitda and (h["net_debt"] or 0.0) > 1.5 * t["ebitda"]:
+            interest, t["interest_expense"], t["interest_how"] = net, net, "net"
+        else:
+            h["net_interest_income"] = net
+    if interest and interest > 0 and t["ebit"] is not None:
+        h["interest_coverage"] = t["ebit"] / interest
     else:
         h["interest_coverage"] = None
-    h["has_interest_data"] = t["interest_expense"] is not None
+    h["has_interest_data"] = interest is not None
+    h["interest_how"] = t.get("interest_how")
     # the same two measures on a cash basis: operating cash flow before interest.  Used for
     # property trusts, whose reported profit swings with gains on the sale of buildings.
-    cash_ebitda = None if t["cfo"] is None else t["cfo"] + (t["interest_expense"] or 0.0)
+    cash_ebitda = None if t["cfo"] is None else t["cfo"] + (interest or 0.0)
     h["cash_ebitda"] = cash_ebitda
     ok = cash_ebitda is not None and cash_ebitda > 0
     h["debt_to_cash_ebitda"] = safe_div(debt_now, cash_ebitda) if ok else None
     h["net_debt_to_cash_ebitda"] = safe_div(h["net_debt"], cash_ebitda) if ok and debt_now is not None else None
-    h["cash_interest_coverage"] = (cash_ebitda / t["interest_expense"]
-                                   if ok and t["interest_expense"] and t["interest_expense"] > 0 else None)
+    h["cash_interest_coverage"] = (cash_ebitda / interest if ok and interest and interest > 0 else None)
     h["current_ratio"] = safe_div(b["current_assets"], b["current_liabilities"])
     h["debt_to_equity"] = safe_div(debt_now, b["equity_all"]) if (b["equity_all"] or 0) > 0 else None
     h["equity_to_assets"] = safe_div(b["equity_all"], b["total_assets"])
@@ -1877,7 +2324,7 @@ def analyze(facts, price=None, shares_hint=None, today=None, overlay=None, split
     # ---- quality checks
     q = {}
     q["piotroski_f"], q["piotroski_tests"] = piotroski(last_fy, prev_fy)
-    q["beneish_m"] = beneish(last_fy, prev_fy)
+    q["beneish_m"], q["beneish_neutral"] = beneish_detail(last_fy, prev_fy)
     dso = lambda s: safe_div(s["receivables"], s["revenue"])                               # noqa: E731
     q["dso_change"] = (None if dso(last_fy) is None or dso(prev_fy) is None
                        else (dso(last_fy) - dso(prev_fy)) * 365.0)
@@ -1889,7 +2336,13 @@ def analyze(facts, price=None, shares_hint=None, today=None, overlay=None, split
     # ---- market value based figures
     bv = dict(b)
     bv["debt"], bv["cash"] = h["debt"], h["cash"]
-    out["valuation"] = valuation_block(price, shares, t, bv, overlay)
+    # earnings per share that the quote source contradicts (a split not yet in the price data,
+    # a figure on another basis) do not carry the price/earnings ratio; the gate's data check
+    # reports the gap itself
+    eps_ok = True
+    if t.get("eps") is not None and eps_hint is not None:
+        eps_ok = abs(t["eps"] - eps_hint) <= max(EPS_GAP_DOLLARS, EPS_GAP_SHARE * max(abs(t["eps"]), abs(eps_hint)))
+    out["valuation"] = valuation_block(price, shares, t, bv, overlay, factor, eps_ok=eps_ok)
     if out["valuation"].get("market_cap") is not None:
         z = dict(last_fy)
         z["operating_income"] = t["ebit"] if t["ebit"] is not None else last_fy["ebit"]
@@ -1918,9 +2371,19 @@ def analyze(facts, price=None, shares_hint=None, today=None, overlay=None, split
     return out
 
 
-def valuation_block(price, shares, t, b, overlay=None):
-    """Market-value ratios from a price, a share count, TTM figures and a balance sheet."""
+def valuation_block(price, shares, t, b, overlay=None, factor=1.0, eps_ok=True):
+    """Market-value ratios from a price, a share count, TTM figures and a balance sheet.
+
+    shares  the count behind the market value (the whole company)
+    factor  whole company / what the shares behind net income stand for (share_basis): above 1
+            where partnership units stand next to the listed shares.  Net income, book equity
+            and the payouts to shareholders are then scaled up to the whole company, so that
+            they are set against a market value of the same scope.
+    eps_ok  False when the trailing EPS is contradicted by a second source: the price/earnings
+            ratio then rests on market value over total profit"""
     overlay = overlay or {}
+    k = factor if factor and factor > 1.0 else 1.0
+    whole = lambda x: None if x is None else x * k                                         # noqa: E731
     v = {"price": price, "market_cap": None}
     mc = overlay.get("market_cap")
     if mc is None and price is not None and shares is not None:
@@ -1928,12 +2391,25 @@ def valuation_block(price, shares, t, b, overlay=None):
     if mc is None:
         return v
     v["market_cap"] = mc
-    ev = mc + (b.get("debt") or 0.0) - (b.get("cash") or 0.0) + (b.get("minority") or 0.0) + (b.get("preferred") or 0.0)
+    # with units counted in the market value, their holders' stake is in it already: the book
+    # value of that same stake (the minority interest) is not added a second time
+    minority = 0.0 if k > 1.02 else (b.get("minority") or 0.0)
+    ev = mc + (b.get("debt") or 0.0) - (b.get("cash") or 0.0) + minority + (b.get("preferred") or 0.0)
     v["enterprise_value"] = ev
     pos = lambda x: x if x is not None and x > 0 else None                                 # noqa: E731
-    # market value over total profit (not price over EPS): stays right across share splits
-    v["pe_ttm"] = safe_div(mc, pos(t.get("net_income"))) or safe_div(price, pos(t.get("eps")))
-    v["earnings_yield"] = safe_div(t.get("net_income"), mc)
+    # price over diluted earnings per share: the usual definition, and the figure anyone can
+    # check from the two numbers on the page.  (Market value over total profit runs lower by
+    # what was bought back during the year, by the dilution and - at banks - by the preferred
+    # dividends.)  Where the filings give no single EPS figure - companies that report it by
+    # share class - market value over total profit stands in.
+    if t.get("eps") is not None and price and eps_ok:
+        v["pe_ttm"] = safe_div(price, pos(t["eps"]))
+        v["earnings_yield"] = safe_div(t["eps"], price)
+        v["pe_basis"] = "eps"
+    else:
+        v["pe_ttm"] = safe_div(mc, pos(whole(t.get("net_income"))))
+        v["earnings_yield"] = safe_div(whole(t.get("net_income")), mc)
+        v["pe_basis"] = "profit" if t.get("eps") is None else "profit_check"
     # market value over operating cash flow: for property trusts the stand-in for price / FFO
     # (net income plus depreciation would count gains on the sale of buildings as earnings)
     v["p_ffo"] = safe_div(mc, pos(t.get("cfo")))
@@ -1945,15 +2421,15 @@ def valuation_block(price, shares, t, b, overlay=None):
     v["ev_ebitda"] = safe_div(ev, pos(t.get("ebitda"))) if ev > 0 else None
     v["ev_sales"] = safe_div(ev, pos(t.get("revenue"))) if ev > 0 else None
     v["p_sales"] = safe_div(mc, pos(t.get("revenue")))
-    v["p_book"] = safe_div(mc, pos(b.get("equity")))
-    tangible = None if b.get("equity") is None else b["equity"] - (b.get("goodwill") or 0.0) - (b.get("intangibles") or 0.0)
+    v["p_book"] = safe_div(mc, pos(whole(b.get("equity"))))
+    tangible = None if b.get("equity") is None else b["equity"] * k - (b.get("goodwill") or 0.0) - (b.get("intangibles") or 0.0)
     v["p_tangible_book"] = safe_div(mc, pos(tangible))
     net_buyback = None if t.get("buybacks") is None else t["buybacks"] - (t.get("stock_issued") or 0.0)
-    v["buyback_yield"] = safe_div(net_buyback, mc)
-    v["dividend_yield"] = safe_div(t.get("dividends"), mc)
+    v["buyback_yield"] = safe_div(whole(net_buyback), mc)
+    v["dividend_yield"] = safe_div(whole(t.get("dividends")), mc)
     v["dividend_yield_after_30pct_tax"] = None if v["dividend_yield"] is None else v["dividend_yield"] * 0.7
     v["shareholder_yield_net"] = plus(v["buyback_yield"], v["dividend_yield_after_30pct_tax"])
-    v["payout_to_fcf"] = safe_div(plus(t.get("dividends"), t.get("buybacks")), pos(t.get("fcf")))
+    v["payout_to_fcf"] = safe_div(whole(plus(t.get("dividends"), t.get("buybacks"))), pos(t.get("fcf")))
     return v
 
 
@@ -1964,13 +2440,20 @@ HIST_MULTIPLES = (("pe", "pe_ttm"), ("ev_ebit", "ev_ebit"), ("p_fcf", "p_fcf"), 
                   ("p_book", "p_book"), ("ev_ebitda", "ev_ebitda"), ("p_ffo", "p_ffo"), ("p_sales", "p_sales"))
 
 
-def valuation_history(facts, month_prices, splits=None, years=10, price_now=None, anchors=None):
+def valuation_history(facts, month_prices, splits=None, years=10, price_now=None, anchors=None, shares_now=None):
     """Month-end valuation multiples using only figures that were public at the time.
 
     month_prices  list of (date, split-adjusted close), ascending
     splits        list of (date, ratio), e.g. (2024-06-10, 10.0) for a 10-for-1 split
     price_now     latest price; adds "now" (today's multiples on the same basis as the
                   history) and "stats" (where today sits in the company's own history)
+    shares_now    today's count of the shares that net income and EPS belong to, from the
+                  quote source (analyze: "shares_attr").  Where the filings count their shares
+                  in another unit - Berkshire in class A equivalents, set against the price of
+                  a class B share; Erie only its 2,542 class B shares - the two differ by a
+                  large factor, and every month's count is restated by it.  (Left as it was,
+                  such a history holds multiples like 0.012, which three decimals cannot tell
+                  apart.)
     Returns {"series": {"pe": [(date, v)...], ...}, "now": {...}, "stats": {...}}
     """
     co = Company(facts, splits=splits, anchors=anchors)     # share counts restated to today's basis
@@ -1987,10 +2470,15 @@ def valuation_history(facts, month_prices, splits=None, years=10, price_now=None
     if not ends or not month_prices:
         return out
     cache = {}
+    scale = 1.0
+    own_now = shares_for_history(co, ends[-1])
+    if shares_now and own_now and not 0.5 <= shares_now / own_now <= 2.0:
+        scale = shares_now / own_now
 
     def figures(end):
         if end not in cache:
-            cache[end] = (ttm_block(co, end), balance_block(co, end), diluted_shares(co, end))
+            sh = shares_for_history(co, end)
+            cache[end] = (ttm_block(co, end), balance_block(co, end), None if sh is None else sh * scale)
         return cache[end]
 
     first = month_prices[-1][0] - dt.timedelta(days=int(365.25 * years))

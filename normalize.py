@@ -10,6 +10,8 @@ import bisect
 import datetime as dt
 import math
 
+VERSION = "4.2"                 # the same in every file of one release (checked by run_daily.check_files)
+
 
 def num(v):
     if v is None or isinstance(v, bool):
@@ -101,6 +103,18 @@ def day(value):
     return s
 
 
+def utc_day(value):
+    """A calendar date sent as midnight UTC (fiscal period ends) -> 'YYYY-MM-DD' or None."""
+    if isinstance(value, bool):
+        return None
+    if not isinstance(value, (int, float)):
+        return day(value)
+    try:
+        return (dt.datetime(1970, 1, 1) + dt.timedelta(seconds=float(value))).date().isoformat()
+    except (OverflowError, ValueError):
+        return None
+
+
 def whole_share_count(listed, implied, cap, price, other_prices=()):
     """The share count behind a company's whole market value -> (count, basis).
 
@@ -162,6 +176,9 @@ def normalise_quote(info, today=None):
         "target_mean": num(g("targetMeanPrice")), "analysts": num(g("numberOfAnalystOpinions")),
         "rating_mean": num(g("recommendationMean")), "short_pct": num(g("shortPercentOfFloat")),
         "quote_type": g("quoteType"), "market_state": g("marketState"),
+        # fiscal calendar as the quote source sees it: which year its "current year" estimate refers to
+        "last_fy_end": utc_day(g("lastFiscalYearEnd")), "next_fy_end": utc_day(g("nextFiscalYearEnd")),
+        "most_recent_quarter": utc_day(g("mostRecentQuarter")),
     }
     nxt = day(g("earningsTimestampStart")) or day(g("earningsTimestamp"))
     if nxt and nxt >= today.isoformat():

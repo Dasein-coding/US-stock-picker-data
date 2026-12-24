@@ -20,6 +20,8 @@ import math
 
 import plan as P
 
+VERSION = "4.2"                 # the same in every file of one release (checked by run_daily.check_files)
+
 DEFAULT_CONFIG = {
     "weights": {"quality": 25, "valuation": 20, "temporary": 15, "events": 5, "timing": 20, "quant": 15},
     "picks": {"max_per_day": 5, "max_per_sector": 2, "min_composite": 60.0, "repeat_block_days": 30,
@@ -33,6 +35,8 @@ DEFAULT_CONFIG = {
         # property trusts: both on a cash basis (operating cash flow before interest)
         "reit_debt_to_ebitda_max": 7.5, "reit_interest_coverage_min": 3.0,
         "utility_interest_coverage_min": 2.0,
+        # interest rate used to estimate the interest bill of a company that states none
+        "interest_rate_assumed": 0.065,
         # trailing EPS against the quote source's figure: allowed gap (relative, or in dollars)
         "eps_check_tolerance": 0.25, "eps_check_dollars": 0.20,
     },
@@ -58,7 +62,8 @@ SECTOR_CN = {"Information Technology": "信息技术", "Health Care": "医疗保
              "Consumer Discretionary": "可选消费", "Communication Services": "通信服务",
              "Industrials": "工业", "Consumer Staples": "必需消费", "Energy": "能源",
              "Utilities": "公用事业", "Real Estate": "房地产", "Materials": "原材料"}
-TEMPLATE_CN = {"general": "一般企业", "bank": "银行", "financial": "保险与资管等金融企业",
+# "bank" also holds the index's "Asset Management & Custody Banks" (BlackRock, State Street ...)
+TEMPLATE_CN = {"general": "一般企业", "bank": "银行、托管行与资管机构", "financial": "保险、券商等金融企业",
                "reit": "房地产信托", "utility": "公用事业"}
 STAGE_CN = {"pick": "今日推荐", "candidate": "候选（未进前五）", "wait": "观察：等待买点",
             "structural": "未通过：下跌可能是基本面原因", "not_cheap": "未通过：估值不够便宜",
@@ -68,6 +73,11 @@ GENERAL_SUBS = ("Financial Exchanges & Data", "Transaction & Payment Processing 
                 "Insurance Brokers", "Real Estate Services", "Real Estate Management & Development")
 # makers with large lending arms: debt ratios of the consolidated group mean little
 CAPTIVE_FINANCE = {"F", "GM", "DE", "CAT", "PCAR", "HOG", "TXT"}
+# A results release this long after a period's end cannot be about that period: quarters end
+# three months apart and are reported within a few weeks.  It is about the next one.
+RESULTS_LAG_DAYS = 95
+# inputs of the M-score that some companies do not report (fundamentals.beneish_detail)
+BENEISH_CN = {"gmi": "毛利率指数", "dsri": "应收账款指数", "aqi": "资产质量指数", "depi": "折旧率指数"}
 
 
 # --------------------------------------------------------------------------
@@ -157,17 +167,38 @@ def template_of(sector, sub):
     return "general"
 
 
+def plain(text):
+    """A formatted number without the minus sign of a rounded zero ("-0.0" -> "0.0")."""
+    return text[1:] if text.startswith("-") and not any(c in "123456789" for c in text) else text
+
+
 def fp(v, digits=1):
     """Format a fraction as a percentage."""
-    return "—" if v is None else ("%." + str(digits) + "f%%") % (v * 100.0)
+    return "—" if v is None else plain(("%." + str(digits) + "f") % (v * 100.0)) + "%"
+
+
+def fgrow(v):
+    """A growth rate for a sentence.  Beyond a tenfold change the base was next to nothing and
+    the percentage says nothing."""
+    if v is None:
+        return "—"
+    if v > 9.99:
+        return "超过 10 倍（上年同期基数很低）"
+    return fp(v)
+
+
+def signed(v, digits=1):
+    """A number with its sign, a rounded zero without one ("+1.2", "-0.3", "0.0")."""
+    text = plain(("%." + str(digits) + "f") % v)
+    return text if text.startswith("-") or not any(c in "123456789" for c in text) else "+" + text
 
 
 def fx(v, digits=1):
-    return "—" if v is None else ("%." + str(digits) + "f倍") % v
+    return "—" if v is None else plain(("%." + str(digits) + "f") % v) + "倍"
 
 
 def fnum(v, digits=2):
-    return "—" if v is None else ("%." + str(digits) + "f") % v
+    return "—" if v is None else plain(("%." + str(digits) + "f") % v)
 
 
 def yi(v):
@@ -175,7 +206,7 @@ def yi(v):
     if v is None:
         return "—"
     a = abs(v) / 1e8
-    return ("%.0f亿" % (v / 1e8)) if a >= 100 else ("%.1f亿" % (v / 1e8))
+    return plain(("%.0f" if a >= 100 else "%.1f") % (v / 1e8)) + "亿"
 
 
 # --------------------------------------------------------------------------
@@ -194,9 +225,10 @@ RED_FLAGS = ("non_reliance", "late_filing", "bankruptcy")
 def filing_flags(sub, today, days=365):
     """Red and yellow flags from the list of recent filings.
 
-    Returns {"flags": [{key, text, date}], "last_results_date": str|None, "last_annual": str|None}
+    Returns {"flags": [{key, text, date}], "last_results_date": str|None, "last_annual": str|None,
+             "results_dates": the days of the latest results filings (8-K item 2.02), newest first}
     """
-    out = {"flags": [], "last_results_date": None, "last_annual": None, "last_quarterly": None}
+    out = {"flags": [], "last_results_date": None, "last_annual": None, "last_quarterly": None, "results_dates": []}
     for row in (sub or {}).get("filings") or []:
         form, filed = row[0], row[1]
         items = row[3] if len(row) > 3 else ""
@@ -208,8 +240,11 @@ def filing_flags(sub, today, days=365):
             out["last_annual"] = filed
         if form == "10-Q" and out["last_quarterly"] is None:
             out["last_quarterly"] = filed
-        if form.startswith("8-K") and "2.02" in (items or "").split(",") and out["last_results_date"] is None and age >= 0:
-            out["last_results_date"] = filed
+        if form.startswith("8-K") and "2.02" in (items or "").split(",") and age >= 0:
+            if out["last_results_date"] is None:
+                out["last_results_date"] = filed
+            if len(out["results_dates"]) < 6 and filed not in out["results_dates"]:
+                out["results_dates"].append(filed)
         if age > days or age < 0:
             continue
         if form.startswith("NT 10"):
@@ -240,14 +275,14 @@ def data_check(rec, g):
        filings data is wrong, the two cover different quarters, or the reported profit holds
        a one-off (a gain on the sale of a business) - in each case the earnings-based
        measures cannot be relied on without a look at the report.
-    2. Market value over total profit against price over profit per share.  The two are the
-       same ratio; where they part, the share count behind the market value and the profit
-       figures do not belong together.  A count that leaves out a share class makes the
-       company look cheaper than it is and fails; shares issued in a merger that the
-       trailing profit does not hold yet make it look dearer and are only pointed out.
-       Where the filings have no single EPS figure (companies that report it by share
-       class), the quote source's EPS takes that side and the comparison is the check of
-       the profit figure itself, so it fails in both directions.
+    2. The share count behind the market value against the count that net income and EPS
+       imply (profit / EPS).  Put differently: market value over total profit and price over
+       profit per share must be the same ratio.  Where they part by more than the tolerance,
+       the market value and the profit figures do not describe the same company: a count that
+       leaves out a share class (too cheap), shares issued in a merger that the trailing
+       profit does not hold yet (too dear), or a profit figure on a different basis.
+       Where the filings have no single EPS figure (companies that report it by share class),
+       the quote source's EPS takes that side.
 
     Passing needs a comparison with the second source; without one the result is "no data"."""
     fund, t = rec["fund"], rec["fund"]["ttm"]
@@ -272,29 +307,66 @@ def data_check(rec, g):
 
     per = ours if ours is not None else theirs
     ni, price = num(t.get("net_income")), num(rec.get("price"))
-    mc = num((fund.get("valuation") or {}).get("market_cap"))
-    if per is not None and per >= usd and ni is not None and ni > 0 and mc and price:
-        whole, each = mc / ni, price / per
+    how = fund.get("shares_how")
+    # the shares that net income belongs to, as the quote source counts them
+    count = num(fund.get("shares_attr")) or num(fund.get("shares"))
+    if not count and price:
+        count = div(num((fund.get("valuation") or {}).get("market_cap")), price)
+    if per is not None and per >= usd and ni is not None and ni > 0 and count and price:
+        whole, each = price * count / ni, price / per
         ratio = whole / each
-        both_ways = ours is None
         if ratio < 1.0 - tol:
             results.append(False)
             parts.append("市值口径不符：市值/净利润 %s，股价/每股收益 %s（市值所用的股数没有包含全部股份，或净利润与每股收益口径不同）" % (
                 fx(whole), fx(each)))
         elif ratio > 1.0 / (1.0 - tol):
-            results.append(not both_ways)
-            parts.append("市值/净利润 %s 高于股价/每股收益 %s：%s" % (
-                fx(whole), fx(each), "两边的利润数字不符" if both_ways else "股数多于利润对应的股数（并购换股或增发后，近十二个月利润尚未完整反映）"))
+            results.append(False)
+            parts.append("市值口径不符：市值/净利润 %s，股价/每股收益 %s（%s）" % (
+                fx(whole), fx(each), "两边的利润数字不符" if ours is None
+                else "股数远多于利润对应的股数：并购换股或增发之后，近十二个月的财务数字还不能代表现在的公司"))
         else:
             results.append(True)
-            parts.append("市值口径相符（市盈率 %s / %s）" % (fx(whole), fx(each)))
-        compared = compared or both_ways
+            parts.append("市值口径相符（市值/净利润 %s，股价/每股收益 %s%s）" % (fx(whole), fx(each), {
+                "units": "；另有可交换的合伙单位，已按整个公司折算",
+                "unclear": "；行情源的两个股数都与财报的净利润/每股收益有出入，市值类指标仅供参考"}.get(how, "")))
+        compared = compared or ours is None
     text = "；".join(parts)
     if False in results:
         return chk("数据核对", False, text, rule)
     if compared:
         return chk("数据核对", True, text, rule)
     return chk("数据核对", None, text + "，未能与第二个来源核对", rule, hard=False)
+
+
+def coverage_check(h, t, minimum, g, net_cash=False, cash=False):
+    """The gate check "利息覆盖": profit before interest over interest expense.
+
+    cash=True: on a cash basis, (operating cash flow + interest) / interest (property trusts).
+    Many companies state their interest expense once a year or only net of interest income,
+    and a few not at all.  The check must not lapse for that reason:
+      - the figure of the last fiscal year or the net figure is used and named as such;
+      - a company without net debt, or one that earns more interest than it pays, passes;
+      - where nothing is stated, the expense is estimated from the debt at a cautious rate, so
+        that a heavily indebted company cannot pass for want of a number."""
+    ic = h.get("cash_interest_coverage") if cash else h.get("interest_coverage")
+    name = "（经营现金流+利息）/利息" if cash else "EBIT/利息"
+    rule = ("不低于 %.1f 倍" if minimum != int(minimum) or cash else "不低于 %.0f 倍") % minimum
+    how = {"carried": "，利息支出取较早一期的数字（公司不逐季披露）", "net": "，公司只披露净利息支出"}.get(h.get("interest_how") or "", "")
+    if ic is not None:
+        return chk("利息覆盖", ic >= minimum, "%s %s%s" % (name, fx(ic), how), rule)
+    if net_cash:
+        return chk("利息覆盖", True, "净现金", rule)
+    if (h.get("net_interest_income") or 0) > 0:
+        return chk("利息覆盖", True, "利息收入多于利息支出（净利息收入 %s 美元）" % yi(h["net_interest_income"]), rule)
+    debt, rate = num(h.get("debt")), g.get("interest_rate_assumed", 0.065)
+    base = num(t.get("cfo")) if cash else num(t.get("ebit"))
+    if debt is not None and debt > 0 and base is not None:
+        cost = debt * rate
+        est = (base + cost) / cost if cash else base / cost
+        return chk("利息覆盖", est >= minimum, "公司没有披露利息支出，按有息负债的 %s 估算：%s 约 %s" % (fp(rate), name, fx(est)), rule)
+    if debt is not None and debt <= 0:
+        return chk("利息覆盖", True, "没有有息负债", rule)
+    return chk("利息覆盖", None, "无利息和负债数据", rule)
 
 
 def gate(rec, sector_roic_median, cfg):
@@ -359,10 +431,7 @@ def gate(rec, sector_roic_median, cfg):
             ok = True if net_cash else (None if nd is None else nd <= g["net_debt_to_ebitda_max"])
             checks.append(chk("杠杆", ok, "净现金" if net_cash else "净负债/EBITDA %s" % fx(nd),
                               "不高于 %.1f 倍" % g["net_debt_to_ebitda_max"], hard=ok is not None))
-            ic = h.get("interest_coverage")
-            ok = (None if not net_cash else True) if ic is None else ic >= g["interest_coverage_min"]
-            checks.append(chk("利息覆盖", ok, "EBIT/利息 %s" % fx(ic) if ic is not None else ("净现金" if net_cash else "无利息数据"),
-                              "不低于 %.0f 倍" % g["interest_coverage_min"], hard=ok is not None))
+            checks.append(coverage_check(h, t, g["interest_coverage_min"], g, net_cash=net_cash))
         f = q.get("piotroski_f")
         checks.append(chk("财务健康（F-score）", None if f is None else f >= g["piotroski_min"], "%s 分（满分9）" % fnum(f, 1),
                           "不低于 %.0f 分" % g["piotroski_min"], hard=f is not None))
@@ -372,8 +441,10 @@ def gate(rec, sector_roic_median, cfg):
             checks.append(chk("盈余质量（M-score）", None, "数据不足，无法计算", "低于 %.2f" % g["beneish_max"], hard=False))
         else:
             excused = mscore > g["beneish_max"] and grow is not None and grow >= g["beneish_growth_excuse"]
+            lacking = [BENEISH_CN[k] for k in q.get("beneish_neutral") or [] if k in BENEISH_CN]
             checks.append(chk("盈余质量（M-score）", True if excused else mscore <= g["beneish_max"],
-                              "%.2f%s" % (mscore, "（收入高速增长 %s 会推高该指标，不单独否决）" % fp(grow) if excused else ""),
+                              "%.2f%s%s" % (mscore, "（收入高速增长 %s 会推高该指标，不单独否决）" % fp(grow) if excused else "",
+                                            "（%s按中性值计：公司不披露所需项目、数值为负，或应收账款不到年收入的 2%%）" % "、".join(lacking) if lacking else ""),
                               "低于 %.2f" % g["beneish_max"]))
     elif tmpl in ("bank", "financial"):
         roe5 = m.get("roe_5y_median")
@@ -389,19 +460,14 @@ def gate(rec, sector_roic_median, cfg):
         checks.append(chk("杠杆", None if de is None else de <= g["reit_debt_to_ebitda_max"],
                           "负债/（经营现金流+利息）%s" % fx(de),
                           "不高于 %.1f 倍" % g["reit_debt_to_ebitda_max"], hard=de is not None))
-        ic = h.get("cash_interest_coverage")
-        checks.append(chk("利息覆盖", None if ic is None else ic >= g["reit_interest_coverage_min"],
-                          "（经营现金流+利息）/利息 %s" % fx(ic),
-                          "不低于 %.1f 倍" % g["reit_interest_coverage_min"], hard=ic is not None))
+        checks.append(coverage_check(h, t, g["reit_interest_coverage_min"], g, cash=True))
         cfo = t.get("cfo")
         checks.append(chk("经营现金流", None if cfo is None else cfo > 0, "近十二个月 %s" % yi(cfo), "为正"))
     elif tmpl == "utility":
         roe5 = m.get("roe_5y_median")
         checks.append(chk("净资产收益率（5年）", None if roe5 is None else roe5 >= g["utility_roe_min"], "ROE 5年中位数 %s" % fp(roe5),
                           "不低于 %s" % fp(g["utility_roe_min"], 0)))
-        ic = h.get("interest_coverage")
-        checks.append(chk("利息覆盖", None if ic is None else ic >= g["utility_interest_coverage_min"], "EBIT/利息 %s" % fx(ic),
-                          "不低于 %.1f 倍" % g["utility_interest_coverage_min"], hard=ic is not None))
+        checks.append(coverage_check(h, t, g["utility_interest_coverage_min"], g))
 
     # --- disclosure red flags
     flags = rec.get("filing_flags") or {"flags": []}
@@ -421,38 +487,164 @@ def gate(rec, sector_roic_median, cfg):
 # --------------------------------------------------------------------------
 # Analyst estimates
 # --------------------------------------------------------------------------
-def fiscal_progress(fund, today):
-    """Share (0..1) of the current fiscal year that has already passed."""
-    ends = fund.get("fiscal_year_ends") or []
-    if not ends:
-        return 0.5
-    return clamp((today - to_date(ends[-1])).days / 365.0, 0.0, 1.0)
-
-
-def ntm_eps(est, fund, today, when="current"):
-    """Expected earnings per share over the next twelve months (blend of two fiscal years)."""
-    tr = (est or {}).get("trend") or {}
-    a, b = num((tr.get("0y") or {}).get(when)), num((tr.get("+1y") or {}).get(when))
-    if a is None and b is None:
+def results_ahead(rec):
+    """The day of a results release that reports a later period than the fundamentals hold, else None."""
+    last, end = rec.get("last_results"), (rec.get("fund") or {}).get("latest_period_end")
+    if not last or not end:
         return None
+    try:
+        return str(last)[:10] if (to_date(last) - to_date(end)).days > RESULTS_LAG_DAYS else None
+    except ValueError:
+        return None
+
+
+def estimate_year_end(rec, today):
+    """The end of the fiscal year that the estimate table calls "0y" (the current year).
+
+    The table moves on to the next fiscal year when the company reports its fourth quarter -
+    weeks before the annual report reaches the filings data.  The year is the first fiscal
+    year end on or after the latest of
+      * half a year after the last fiscal year the filings hold in full;
+      * three weeks after the newest period known to be reported (the fundamentals in use,
+        the quote source's "most recent quarter", the newest quarter in the table of earnings
+        surprises) - that period lies in an earlier year or ends one;
+      * the day of the latest results release (rec["last_results"]): a release after a
+        fiscal year's end reports that year.
+    These can lag by some days and none runs ahead.  Where they disagree with the table for a
+    while, the later year is the safer reading: a year taken too early would put the forward
+    earnings one year of growth too high, a year taken too late puts them too low.
+
+    Fiscal years end where the filings' last one did, a year apart - unless the quote source
+    names a year end at another time of the year: the company has then changed its fiscal
+    year (Ferguson: from July to December), and the years are counted from that date.  The
+    source's date is used for this alone, and where the filings give no fiscal year at all;
+    whether it moves on with the calendar or with the company's report could not be
+    established, so it does not decide the year."""
+    fund, quote, est = rec["fund"], rec.get("quote") or {}, rec.get("est") or {}
+
+    def date_of(v):
+        try:
+            return to_date(v) if v else None
+        except ValueError:
+            return None
+
+    stated = date_of(quote.get("next_fy_end"))
+    if stated and not -100 <= (stated - today).days <= 400:
+        stated = None
+    ends = [d for d in (date_of(x) for x in fund.get("fiscal_year_ends") or []) if d]
+    if not ends:
+        return stated
+    anchor = ends[-1]
+    if stated:
+        off = (stated - anchor).days % 365
+        if min(off, 365 - off) > 40:                 # another time of the year: the fiscal year was changed
+            anchor = stated
+    floor = ends[-1] + dt.timedelta(days=180)
+    quarters = [x.get("quarter") for x in est.get("surprises") or [] if isinstance(x, dict)]
+    reported = [d for d in map(date_of, [fund.get("latest_period_end"), quote.get("most_recent_quarter")] + quarters)
+                if d and d <= today]
+    if reported:
+        floor = max(floor, max(reported) + dt.timedelta(days=21))
+    last = date_of(rec.get("last_results"))
+    if last and last <= today:
+        floor = max(floor, last - dt.timedelta(days=3))
+    years = -(-(floor - anchor).days // 365)         # rounded up
+    return anchor + dt.timedelta(days=365 * years)
+
+
+def fiscal_progress(rec, today):
+    """Share (0..1) of the estimate table's current fiscal year ("0y") that has passed."""
+    end = estimate_year_end(rec, today)
+    if end is None:
+        return 0.5
+    return clamp(1.0 - (end - today).days / 365.0, 0.0, 1.0)
+
+
+def estimate_rows(est):
+    """The two fiscal years of the estimate table, checked against each other.
+
+    -> {"0y"/"+1y": {"avg", "trend": {column: value} or None, "n"}, "mixed": bool}
+
+    The table comes as two lists: the estimate of each year (mean, analysts, the year before)
+    and how that mean has moved over 90 days.  Mostly they agree.  They do not
+      * for some days after a company reports its fourth quarter: the first list has moved on
+        a year while a row of the second still shows the year just reported.  The mean of the
+        first list counts then, and that row's history is not used (`trend` None);
+      * where the two years rest on different measures (most analysts give earnings before
+        special items, a few after): the next year's "year before" then differs from the
+        current year's mean (`mixed`)."""
+    tr, ee = (est or {}).get("trend") or {}, (est or {}).get("eps_est") or {}
+    out = {"mixed": False}
+    for k in ("0y", "+1y"):
+        row, hist = ee.get(k) or {}, tr.get(k) or {}
+        avg, cur = num(row.get("avg")), num(hist.get("current"))
+        same = avg is None or cur is None or abs(avg - cur) <= 0.01 * max(abs(avg), abs(cur), 0.05)
+        out[k] = {"avg": avg if avg is not None else cur, "trend": hist if (same and cur is not None) else None,
+                  "n": num(row.get("numberOfAnalysts")), "year_ago": num(row.get("yearAgoEps"))}
+    a, ya = out["0y"]["avg"], out["+1y"]["year_ago"]
+    if a is not None and ya is not None and a > 0 and ya > 0 and abs(ya / a - 1.0) > 0.05:
+        out["mixed"] = True
+    return out
+
+
+def ntm_eps(est, rec, today):
+    """Expected earnings per share over the next twelve months: the two fiscal years of the
+    estimate table, weighted by how much of the current one has passed."""
+    rows = estimate_rows(est)
+    f = fiscal_progress(rec, today)
+    a, b = rows["0y"]["avg"], rows["+1y"]["avg"]
     if a is None or b is None:
         return a if b is None else b
-    f = fiscal_progress(fund, today)
-    return (1.0 - f) * a + f * b
+    plain = (1.0 - f) * a + f * b
+    if rows["mixed"] and plain > 0:
+        # the two years put on one measure - the one with more analysts behind it.  The lower
+        # of this and the plain blend counts: in doubt the forward earnings are not flattered
+        n0, n1, ya = rows["0y"]["n"] or 0, rows["+1y"]["n"] or 0, rows["+1y"]["year_ago"]
+        alt = (1.0 - f) * ya + f * b if n1 > n0 else a * (1.0 + f * (b / ya - 1.0))
+        if alt > 0:
+            plain = min(plain, alt)
+    return plain
+
+
+def ntm_history(est, rec, today, column):
+    """The same blend from one column of the table's 90-day history ("current", "30daysAgo",
+    "90daysAgo"); None unless every year that carries weight has a usable history, so that a
+    change is never measured between two different fiscal years."""
+    rows = estimate_rows(est)
+    f = fiscal_progress(rec, today)
+    total = 0.0
+    for k, weight in (("0y", 1.0 - f), ("+1y", f)):
+        v = num((rows[k]["trend"] or {}).get(column))
+        if v is None:
+            if weight > 0.05:
+                return None
+            continue
+        total += weight * v
+    return total if total else None
+
+
+def change(now, before):
+    """now / before - 1 from a positive starting level, else None."""
+    return None if now is None or before is None or before <= 0 else now / before - 1.0
 
 
 def estimate_view(rec, today):
     """What the analyst numbers say: forward earnings, their recent change, revisions."""
-    est, fund, quote = rec.get("est") or {}, rec["fund"], rec.get("quote") or {}
+    est, quote = rec.get("est") or {}, rec.get("quote") or {}
     price = rec["price"]
-    out = {"available": bool(est.get("trend"))}
-    now, ago90, ago30 = (ntm_eps(est, fund, today, k) for k in ("current", "90daysAgo", "30daysAgo"))
+    out = {"available": bool(est.get("trend") or est.get("eps_est"))}
+    year_end = estimate_year_end(rec, today)
+    out["year_end"] = None if year_end is None else year_end.isoformat()
+    out["mixed"] = estimate_rows(est)["mixed"]
+    now = ntm_eps(est, rec, today)
     if now is None:                                  # the batch quote still gives next-year EPS
         now = num(quote.get("eps_fwd"))
     out["eps_ntm"] = now
     out["pe_fwd"] = div(price, now) if now and now > 0 else None
-    out["eps_chg_90d"] = None if not ago90 or ago90 <= 0 or now is None else now / ago90 - 1.0
-    out["eps_chg_30d"] = None if not ago30 or ago30 <= 0 or now is None else now / ago30 - 1.0
+    # changes are measured within the history of the estimates, like against like
+    latest = ntm_history(est, rec, today, "current")
+    out["eps_chg_90d"] = change(latest, ntm_history(est, rec, today, "90daysAgo"))
+    out["eps_chg_30d"] = change(latest, ntm_history(est, rec, today, "30daysAgo"))
     rv = (est.get("revisions") or {})
     up = dn = 0
     for k in ("0y", "+1y"):
@@ -556,6 +748,9 @@ def fair_value(rec, view, rf, cfg):
     fund, tmpl, price = rec["fund"], rec["template"], rec["price"]
     mo = cfg["model"]
     shares = num(fund.get("shares"))
+    # where partnership units stand next to the listed shares, `shares` counts both and the
+    # profit and book equity of the listed shares are scaled up to the whole company
+    factor = max(1.0, num(fund.get("share_factor")) or 1.0)
     beta = num((rec.get("quote") or {}).get("beta")) or num(rec["tech"].get("beta_1y"))
     r = discount_rate(beta, rf, cfg)
     out = {"method": None, "bear": None, "base": None, "bull": None, "mos": None, "assumptions": {}}
@@ -572,8 +767,8 @@ def fair_value(rec, view, rf, cfg):
             if s and cur and usable_history(key, s):
                 out["bear"], out["base"], out["bull"] = (round(price * s[k] / cur, 2) for k in ("p25", "median", "p75"))
                 out["method"] = "own_range"
-                out["assumptions"] = {"multiple": key, "now": cur, "p25": s["p25"], "median": s["median"],
-                                      "p75": s["p75"], "months": s["n"]}
+                out["assumptions"] = {"multiple": key, "multiple_cn": HIST_CN.get(key, key), "now": cur,
+                                      "p25": s["p25"], "median": s["median"], "p75": s["p75"], "months": s["n"]}
                 return True
         return False
 
@@ -589,12 +784,12 @@ def fair_value(rec, view, rf, cfg):
         # now and over several years, so that neither a capex peak nor a one-off decides it;
         # for cyclical companies only the five-year averages count (no credit for a peak year)
         sbc = t.get("sbc") or 0.0
-        ni_now = t.get("net_income")
+        ni_now = None if t.get("net_income") is None else t["net_income"] * factor
         capped = forward_cap(rec, view, cfg)
         if capped is not None and ni_now is not None:
             ni_now = min(ni_now, capped * shares)   # trailing profit holds a one-off or sits at a peak
         cands = [] if cyc else [ni_now, None if t.get("fcf") is None else t["fcf"] - sbc]
-        ni_n = [y["net_income"] for y in years[-n:] if y.get("net_income") is not None]
+        ni_n = [y["net_income"] * factor for y in years[-n:] if y.get("net_income") is not None]
         if len(ni_n) >= 3:
             cands.append(sum(ni_n) / len(ni_n))
         fcf_n = [y["fcf"] for y in years[-n:] if y.get("fcf") is not None]
@@ -614,8 +809,8 @@ def fair_value(rec, view, rf, cfg):
         scen = {"bear": (max(0.5 * g1 - 0.01, -0.02), r + 0.01, 0.9),
                 "base": (g1, r, 1.0),
                 "bull": (min(1.3 * g1 + 0.01, 0.15), r - 0.005, 1.0)}
-        for k, (gg, rr, scale) in scen.items():
-            out[k] = round(e0 * scale * pv_multiple(gg, rr, gt) / shares, 2)
+        for name, (gg, rr, scale) in scen.items():
+            out[name] = round(e0 * scale * pv_multiple(gg, rr, gt) / shares, 2)
         out["method"] = "dcf"
         out["assumptions"] = {"owner_earnings": e0, "growth_5y": round(g1, 4), "discount_rate": round(r, 4),
                               "terminal_growth": gt, "beta_used": beta, "risk_free": rf, "cyclical": bool(cyc),
@@ -626,13 +821,13 @@ def fair_value(rec, view, rf, cfg):
         roe = num(m.get("roe_5y_median")) or num(m.get("roe"))
         if not equity or equity <= 0 or roe is None:
             return out
-        bvps = equity / shares
+        bvps = equity * factor / shares
         r_e = clamp(r + 0.015, 0.095, 0.12)
         roe_n = clamp(roe, 0.0, 0.18)
         gg = min(0.035, roe_n * 0.3)
-        for k, mult in (("bear", 0.8), ("base", 1.0), ("bull", 1.1)):
+        for name, mult in (("bear", 0.8), ("base", 1.0), ("bull", 1.1)):
             pb = max(0.3, (roe_n * mult - gg) / (r_e - gg))
-            out[k] = round(bvps * pb, 2)
+            out[name] = round(bvps * pb, 2)
         out["method"] = "roe"
         out["assumptions"] = {"book_value_per_share": round(bvps, 2), "roe_normal": round(roe_n, 4),
                               "discount_rate": round(r_e, 4), "growth": round(gg, 4)}
@@ -649,6 +844,7 @@ def fair_value(rec, view, rf, cfg):
 HIST_KEYS = {"general": ("ev_ebit", "pe", "p_fcf", "ev_sales"), "bank": ("pe", "p_book"),
              "financial": ("pe", "p_book"), "reit": ("p_ffo", "ev_ebitda", "p_book"),
              "utility": ("pe", "ev_ebitda", "p_book")}
+HIST_VALUE_KEY = {"pe": "pe_ttm"}                 # name in the valuation block where it differs
 HIST_CN = {"ev_ebit": "EV/EBIT", "pe": "市盈率", "p_fcf": "市值/自由现金流", "ev_sales": "EV/收入",
            "p_book": "市净率", "ev_ebitda": "EV/EBITDA", "p_ffo": "市值/经营现金流", "p_sales": "市销率"}
 
@@ -682,6 +878,21 @@ def own_history(rec, cap=None):
                "p25": s["p25"], "p75": s["p75"], "n": s["n"]}
         if note:
             row["basis"] = note
+        else:
+            # The history is worked out per share from the filings' own share count.  Where that
+            # count is in another unit than the listed share (Berkshire: class A equivalents
+            # against the price of a class B share), the levels mean nothing as they stand; where
+            # partnership units stand next to the listed shares, they cover the listed part of
+            # the company only (Simon Property: 16.5 against the 19.3 of the whole company shown
+            # beside it).  The rank within the history does not depend on the unit; the levels
+            # are restated on today's multiple so that they can be read.
+            shown = num((rec["fund"].get("valuation") or {}).get(HIST_VALUE_KEY.get(k, k)))
+            units = rec["fund"].get("shares_how") == "units"
+            if shown and cur and (not 0.5 <= shown / cur <= 2.0 or (units and abs(shown / cur - 1.0) > 0.02)):
+                scale = shown / cur
+                for field in ("now", "median", "p25", "p75"):
+                    row[field] = round(row[field] * scale, 3)
+                row["basis"] = "rebased"
         detail.append(row)
         pcts.append(pct)
     return (sum(pcts) / len(pcts) if pcts else None), detail
@@ -738,8 +949,10 @@ def temporary(rec, view, cfg):
         e_yoy, r_yoy = g.get("eps_yoy_latest_q"), g.get("revenue_yoy_latest_q")
         okc = sum(1 for x in (e_yoy, r_yoy) if x is not None and x >= 0)
         parts["decomposition"] = (10.0, 20.0, 28.0)[okc]
-        text.append("近3个月股价 %s；没有分析师预期数据，改用最新季度同比（收入 %s，EPS %s）近似判断"
-                    % (fp(d_price), fp(r_yoy), fp(e_yoy)))
+        why = ("分析师预期刚换到新的财年，90 天前后的数字不可比" if out["estimates"] and view.get("eps_ntm") is not None
+               else "没有分析师预期数据")
+        text.append("近3个月股价 %s；%s，改用最新季度同比（收入 %s，EPS %s）近似判断"
+                    % (fp(d_price), why, fgrow(r_yoy), fgrow(e_yoy)))
 
     # 2. are analysts still cutting?
     br, c30 = view.get("rev_breadth_30d"), view.get("eps_chg_30d")
@@ -764,7 +977,7 @@ def temporary(rec, view, cfg):
     pts += 3.0 if ls is not None and ls >= 0 else (1.5 if ls is None else 0.0)
     parts["operations"] = pts
     text.append("最新季度收入同比 %s、EPS 同比 %s%s"
-                % (fp(r_yoy), fp(e_yoy), "" if dm is None else "，营业利润率同比变动 %+.1f 个百分点" % (dm * 100)))
+                % (fgrow(r_yoy), fgrow(e_yoy), "" if dm is None else "，营业利润率同比变动 %s 个百分点" % signed(dm * 100)))
 
     # 4. is it the stock or the whole sector?
     rel = tech.get("rel_sector_3m")
@@ -1044,6 +1257,11 @@ def score_universe(recs, cfg, today, rf=None, recent_picks=None, errors=None):
         if r.get("price_stale"):
             r["stage_text"] = "通过全部筛选，但最新一个交易日的行情没有取到（价格停留在 %s），今日不推荐" % r.get("price_date")
             continue
+        ahead = results_ahead(r)
+        if ahead:                                   # the price has seen results that the figures here have not
+            r["stage_text"] = "通过全部筛选，但公司已于 %s 发布更新一期的业绩，新财报还没有进入数据（财务数字截至 %s），今日不推荐，数据更新后再评估" % (
+                ahead, r["fund"].get("latest_period_end"))
+            continue
         if (r.get("plan") or {}).get("status") != "ok":
             r["stage_text"] = "通过全部筛选，但无法生成建仓计划：" + str((r.get("plan") or {}).get("reason") or "")
             continue
@@ -1099,8 +1317,18 @@ def thesis(r, cfg):
         q.append("质量分 %.0f（在同类 %s 中的百分位）" % (r["quality_score"], TEMPLATE_CN[r["template"]]))
 
     va = out["valuation"]
-    va.append("市盈率（近12个月）%s，预期市盈率 %s，EV/EBIT %s，自由现金流收益率 %s"
-              % (fx(v.get("pe_ttm")), fx(view.get("pe_fwd")), fx(v.get("ev_ebit")), fp(v.get("fcf_yield"))))
+    # the measures that mean something for this kind of company (a bank has no enterprise value
+    # or free cash flow in the usual sense; a property trust is read on its cash flow)
+    head = "市盈率（近12个月）%s，预期市盈率 %s" % (fx(v.get("pe_ttm")), fx(view.get("pe_fwd")))
+    if r["template"] in ("bank", "financial"):
+        head += "，市净率 %s，股息率 %s" % (fx(v.get("p_book")), fp(v.get("dividend_yield")))
+    elif r["template"] == "reit":
+        head += "，市值/经营现金流 %s，EV/EBITDA %s，股息率 %s" % (fx(v.get("p_ffo")), fx(v.get("ev_ebitda")), fp(v.get("dividend_yield")))
+    elif r["template"] == "utility":
+        head += "，EV/EBITDA %s，股息率 %s" % (fx(v.get("ev_ebitda")), fp(v.get("dividend_yield")))
+    else:
+        head += "，EV/EBIT %s，自由现金流收益率 %s" % (fx(v.get("ev_ebit")), fp(v.get("fcf_yield")))
+    va.append(head)
     for d in r["hist_detail"][:3]:
         va.append("%s处于自身近 %d 个月历史的 %s 分位（历史中位数 %s，同口径下现为 %s）"
                   % (d["name"], d["n"], fp(d["pct"], 0), fx(d["median"]), fx(d["now"])))
@@ -1112,9 +1340,18 @@ def thesis(r, cfg):
                   % (how, fnum(fair["bear"]), fnum(fair["base"]), fnum(fair["bull"]), fp(fair["mos"], 0)))
     if view.get("target_mean"):
         va.append("分析师目标价均值 %s 美元（较现价 %s），仅作参照" % (fnum(view["target_mean"]), fp(view.get("target_upside"), 0)))
-    whole, listed = num((r.get("quote") or {}).get("shares")), num((r.get("quote") or {}).get("shares_listed"))
-    if whole and listed and whole > 1.02 * listed:
-        va.append("公司有多类股份（或可转换的合伙单位）：市值和每股估值按全部 %.2f 亿股计算，上市交易的这一类为 %.2f 亿股" % (whole / 1e8, listed / 1e8))
+    whole, listed = num(f.get("shares")), num((r.get("quote") or {}).get("shares_listed"))
+    how = f.get("shares_how")
+    if how == "units" and whole and listed:
+        va.append("公司在上市股份之外还有可交换的合伙单位：市值按整个公司 %.2f 亿股（份）计算，净资产和分红回购按同一口径折算；上市股份为 %.2f 亿股" % (whole / 1e8, listed / 1e8))
+    elif how == "unclear" and whole and listed:
+        va.append("行情源给出的两个股数（全部 %.2f 亿股、上市的一类 %.2f 亿股）都与财报的净利润/每股收益对不上：市盈率按股价/每股收益计算，不受影响；市值、EV 和市净率等指标仅供参考" % (whole / 1e8, listed / 1e8))
+    elif how == "all" and whole and listed:
+        va.append("公司有多类股份：市值按全部 %.2f 亿股计算，上市交易的这一类为 %.2f 亿股" % (whole / 1e8, listed / 1e8))
+    if v.get("pe_basis") == "profit" and v.get("pe_ttm"):
+        va.append("财报数据里没有单一口径的每股收益（多为按股份类别分别披露），市盈率按市值/净利润计算")
+    elif v.get("pe_basis") == "profit_check" and v.get("pe_ttm"):
+        va.append("财报数据的每股收益与行情源相差过大（见“数据核对”），市盈率改按市值/净利润计算，仅供参考")
 
     ti = out["timing"]
     ti.extend(t.get("setup_notes") or [])
@@ -1132,6 +1369,8 @@ def thesis(r, cfg):
         rk.append("没有取到分析师预期数据，“暂时性”判断只用了已披露的财报数据")
     elif view.get("thin"):
         rk.append("覆盖的分析师不足 3 人，盈利预期不构成一致预期，“暂时性”判断只用了已披露的财报数据")
+    if r["template"] in ("general", "utility") and f["ttm"].get("ebit_estimated"):
+        rk.append("公司的利润表不单列营业利润：这里的营业利润按“税前利润 + 利息支出”推算，其中含利息收入和其他营业外损益，EV/EBIT、ROIC 等指标是近似值")
     if f.get("revenue_source") and f["revenue_source"] != "sec":
         rk.append("财报数据里没有可用的收入总额：收入" + ("取自行情源" if f["revenue_source"] == "quote" else "由费用合计加税前利润（银行为净利息收入加非息收入）推算") + "，相关比率是近似值")
     if f.get("capex_source") == "quote":
@@ -1162,6 +1401,12 @@ def thesis(r, cfg):
                   % (yi(own_rev), yi(q_rev)))
     if f.get("period_repairs"):
         rk.append("财报数据里有期间标错的数字（如把全年数标在第四季度上），已按年度数和累计数校正")
+    ahead = results_ahead(r)
+    if ahead:
+        rk.append("公司已于 %s 发布了更新一期的业绩（或业绩预告），这份财报还没有进入数据：这里的财务数字截至 %s，而股价和分析师预期已经反映了新业绩，请先看这份业绩再做判断" % (
+            ahead, f["latest_period_end"]))
+    if view.get("mixed"):
+        rk.append("分析师预期里本财年和下财年的 EPS 口径不一致（多数分析师给的是剔除一次性项目后的数字，少数给的是含一次性项目的），预期市盈率按较低的盈利预期计算，仅供参考")
     if f.get("latest_source") == "quote" and f.get("sec_latest_end") and f["sec_latest_end"] < str(f.get("latest_period_end") or ""):
         rk.append("SEC 的结构化数据只到 %s，其后各季的数字取自行情源的财报数据，细节请对照公司的季报（10-Q）" % f["sec_latest_end"])
     if f.get("gap_filled"):
